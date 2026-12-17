@@ -275,6 +275,17 @@ class DuplexV0Options:
         return cls(**parsed)
 
 
+def _drop_deleted_audio(state: DuplexV0PluginSessionState, conversation: object) -> None:
+    """Keep PCM only while every user message it is bound to is still in the conversation.
+
+    A merged turn's PCM has no per-message provenance to split, so once any of
+    its messages is deleted the PCM goes rather than replaying deleted audio.
+    """
+    history = conversation if isinstance(conversation, Sequence) else ()
+    live = {id(m.get("content")) for m in history if isinstance(m, Mapping) and m.get("role") == "user"}
+    state.audio_history = [(k, v) for k, v in state.audio_history if all(id(x) in live for x in k)]
+
+
 def _cap_audio_turns(
     messages: list[dict[str, object]], audios: list[tuple[object, int]], *, max_audios: int
 ) -> tuple[list[dict[str, object]], list[tuple[object, int]]]:
@@ -494,8 +505,6 @@ class DuplexV0Plugin(DuplexModelPlugin):
     ) -> bool:
         raw_hist = config.get("conversation", [])
         history = raw_hist if isinstance(raw_hist, Sequence) else []
-        live = {id(m.get("content")) for m in history if isinstance(m, Mapping) and m.get("role") == "user"}
-        state.audio_history = [(k, v) for k, v in state.audio_history if any(id(x) in live for x in k)]
         if not payload.get("audio"):
             return False
         pending = tuple(
@@ -521,6 +530,7 @@ class DuplexV0Plugin(DuplexModelPlugin):
         bind_history: bool = True,
     ) -> dict[str, object]:
         assert isinstance(state, DuplexV0PluginSessionState)
+        _drop_deleted_audio(state, config.get("conversation", []))
         current_in_history = self._bind_audio_history(config, state=state, payload=payload) if bind_history else False
         raw_hist = config.get("conversation", [])
         history = list(raw_hist) if isinstance(raw_hist, Sequence) else []

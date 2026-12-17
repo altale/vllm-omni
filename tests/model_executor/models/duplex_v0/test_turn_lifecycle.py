@@ -461,3 +461,36 @@ async def test_judge_submit_failure_releases_after_the_append_that_started_it() 
         await send_audio(harness, turn_audio(3, 3))
         assert orch.is_held is False
         assert "response.created" in _types(drain_events(harness))
+
+
+# --------------------------------------------------------------------------- #
+# Deleting one message of a merged turn drops the shared PCM                  #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_deleting_part_of_a_merged_turn_drops_its_pcm() -> None:
+    async with duplex_v0_session(
+        custom_options={"endpointing": "manual", "think_first": False, "lead_in": False},
+    ) as (harness, _):
+        await send_audio(harness, voiced(2, 0.2))
+        await harness.run(Commit())
+        await send_audio(harness, voiced(3, 0.3))
+        await harness.run(Commit())
+        await harness.run(CreateResponse())
+        sub = harness.port.submissions[-1]
+        assert [len(a[0]) for a in sub.prompt["multi_modal_data"]["audio"]] == [5 * FRAME_SAMPLES]
+        emit_reply(harness, sub.context.request_id, "Answer.", finished=True)
+        await harness.settle()
+        resp_id = harness.runner.session.last_response_id
+        await harness.run(AckPlayback(response_id=resp_id, played_ms=200, committed_ms=200))
+
+        history, item_ids = harness.runner.session.history_for_prompt()
+        first_user = next(i for m, i in zip(history, item_ids) if m.get("role") == "user")
+        harness.runner.session.delete_history_item(first_user)
+
+        await send_audio(harness, voiced(1, 0.4))
+        await harness.run(Commit())
+        await harness.run(CreateResponse())
+        clips = harness.port.submissions[-1].prompt["multi_modal_data"]["audio"]
+        assert [len(a[0]) for a in clips] == [FRAME_SAMPLES]
