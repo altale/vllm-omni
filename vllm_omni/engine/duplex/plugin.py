@@ -37,7 +37,6 @@ from vllm_omni.engine.duplex.contracts import (
     DuplexFence,
     DuplexOutputContext,
     DuplexOutputDecision,
-    DuplexStageRequestContext,
     ToolCallAbandonReason,
     abandoned_tool_call_notice,
 )
@@ -254,27 +253,12 @@ class DuplexTurnOrchestrationHost(ABC):
 
     @property
     @abstractmethod
-    def session_id(self) -> str: ...
+    def fence(self) -> DuplexFence:
+        """The session's current identity (session id, epoch, turn id)."""
 
     @property
     @abstractmethod
     def is_open(self) -> bool: ...
-
-    @property
-    @abstractmethod
-    def epoch(self) -> int: ...
-
-    @property
-    @abstractmethod
-    def turn_id(self) -> int: ...
-
-    @property
-    @abstractmethod
-    def input_seq(self) -> int: ...
-
-    @property
-    @abstractmethod
-    def config_generation(self) -> int: ...
 
     @property
     @abstractmethod
@@ -305,12 +289,17 @@ class DuplexTurnOrchestrationHost(ABC):
     @abstractmethod
     async def submit_owned_request(
         self,
-        context: DuplexStageRequestContext,
-        prompt: dict[str, object],
         *,
+        request_id: str,
+        fence: DuplexFence,
+        stage_id: int,
+        final_stage_id: int,
+        sampling_params: tuple[object, ...],
+        prompt: dict[str, object],
         timeout_s: float | None = None,
         bind_active_response: bool = False,
-    ) -> None: ...
+    ) -> None:
+        """Submit a session-owned request; the host fills in the session's request context."""
 
     @abstractmethod
     async def release_owned_request(

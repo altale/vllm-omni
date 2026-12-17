@@ -206,10 +206,6 @@ class DuplexV0PluginSessionState(DefaultDuplexModelSessionState):
 
     audio_buffer: DuplexV0PcmBuffer = field(default_factory=DuplexV0PcmBuffer)
     audio_history: list[tuple[tuple[object, ...], dict[str, object]]] = field(default_factory=list)
-    active_system_prompt: str = ""
-    active_turn_messages: list[dict[str, object]] = field(default_factory=list)
-    active_turn_audios: list[tuple[object, int]] = field(default_factory=list)
-    active_turn_thought: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -573,9 +569,49 @@ class DuplexV0Plugin(DuplexModelPlugin):
             **config,
             "_step_audio_messages": messages,
             "_step_audio_audios": audios,
-            "_step_audio_state": state,
-            "_step_audio_draft": not bind_history,
         }
+
+    def resolve_turn(
+        self,
+        prepared: Mapping[str, object],
+        *,
+        runtime_config: Mapping[str, object],
+        payload: Mapping[str, object],
+    ) -> tuple[str, list[dict[str, object]], list[tuple[object, int]]]:
+        """Return the system prompt, messages and audio clips ``prepare_prompt_config`` resolved."""
+        system_prompt = str(runtime_config.get("instructions") or prepared.get("instructions") or DEFAULT_SYSTEM_PROMPT)
+        raw_msgs = prepared.get("_step_audio_messages")
+        raw_auds = prepared.get("_step_audio_audios")
+        messages = list(raw_msgs) if isinstance(raw_msgs, Sequence) else []
+        audios = list(raw_auds) if isinstance(raw_auds, Sequence) else []
+        if not messages and payload.get("audio"):
+            audios.append((self.decode_pcm_f32(payload), STEP_AUDIO_INPUT_SAMPLE_RATE_HZ))
+            messages.append({"role": "user", "content": [{"type": "audio"}]})
+        return system_prompt, messages, audios
+
+    def build_reply_prompt(
+        self,
+        request_id: str,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, object]],
+        audios: list[tuple[object, int]],
+        wants_audio: bool,
+    ) -> dict[str, object]:
+        """Build a direct (non Think-First) reply prompt and open its data-plane stream."""
+        prompt = build_spoken_prompt(
+            messages,
+            audios=audios,
+            system_prompt=system_prompt,
+            reply_prefix=self._options.reply_prefix if wants_audio else "",
+        )
+        if not wants_audio:
+            prompt["additional_information"] = {"skip_token2wav": [True]}
+            self.mark_stage0_only_request(request_id)
+        self.data_plane.begin_request(
+            request_id, starts_in_think=wants_audio and self._options.reply_prefix.startswith("<think>")
+        )
+        return prompt
 
     def plan_append(
         self,
@@ -591,37 +627,15 @@ class DuplexV0Plugin(DuplexModelPlugin):
         sampling_params: object | None = None,
     ) -> DuplexAppendPlan:
         del fence, seq, turn_seq, final, sampling_params
-        system_prompt = str(
-            runtime_config.get("instructions") or session_config.get("instructions") or DEFAULT_SYSTEM_PROMPT
+        system_prompt, messages, audios = self.resolve_turn(
+            session_config, runtime_config=runtime_config, payload=payload
         )
-        raw_msgs = session_config.get("_step_audio_messages")
-        raw_auds = session_config.get("_step_audio_audios")
-        state = session_config.get("_step_audio_state")
-        messages = list(raw_msgs) if isinstance(raw_msgs, Sequence) else []
-        audios = list(raw_auds) if isinstance(raw_auds, Sequence) else []
-        if not messages and payload.get("audio"):
-            audios.append((self.decode_pcm_f32(payload), STEP_AUDIO_INPUT_SAMPLE_RATE_HZ))
-            messages.append({"role": "user", "content": [{"type": "audio"}]})
         if not messages:
             raise DuplexRuntimeConfigError("Step-Audio R1.1 generation requires committed audio or history")
-        if isinstance(state, DuplexV0PluginSessionState) and not session_config.get("_step_audio_draft"):
-            state.active_system_prompt = system_prompt
-            state.active_turn_messages = list(messages)
-            state.active_turn_audios = list(audios)
-
         modalities = session_config.get("modalities", ("text", "audio"))
         wants_audio = isinstance(modalities, Sequence) and "audio" in modalities
-        prompt = build_spoken_prompt(
-            messages,
-            audios=audios,
-            system_prompt=system_prompt,
-            reply_prefix=self._options.reply_prefix if wants_audio else "",
-        )
-        if not wants_audio:
-            prompt["additional_information"] = {"skip_token2wav": [True]}
-            self.mark_stage0_only_request(request_id)
-        self.data_plane.begin_request(
-            request_id, starts_in_think=wants_audio and self._options.reply_prefix.startswith("<think>")
+        prompt = self.build_reply_prompt(
+            request_id, system_prompt=system_prompt, messages=messages, audios=audios, wants_audio=wants_audio
         )
         return DuplexAppendPlan(prompt=prompt)
 

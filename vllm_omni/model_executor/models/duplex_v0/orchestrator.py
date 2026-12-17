@@ -27,7 +27,6 @@ from vllm.sampling_params import RequestOutputKind
 
 from vllm_omni.engine.duplex.contracts import (
     DuplexFence,
-    DuplexStageRequestContext,
     duplex_resource_request_id,
 )
 from vllm_omni.engine.duplex.plugin import (
@@ -99,7 +98,6 @@ class _Reply:
     snapshot_payload: dict[str, object] | None = None
     main_request_id: str | None = None
     initial_request_id: str = ""
-    main_stage_id: int = 0
     judge_request_id: str | None = None
     lead_in_request_id: str | None = None
     judge_decided: bool = False
@@ -152,7 +150,7 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
         return self._detector.assistant_played_ms if self._detector is not None else 0
 
     def _is_live_reply(self, reply: _Reply) -> bool:
-        return self._reply is reply and self._host.is_open and self._host.epoch == reply.fence.epoch
+        return self._reply is reply and self._host.is_open and self._host.fence.epoch == reply.fence.epoch
 
     @staticmethod
     def _cancel_timers(reply: _Reply) -> None:
@@ -299,7 +297,7 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
         if reply is None or not reply.held:
             return
         await self._teardown_reply(reply, abort=True)
-        logger.debug("Duplex session %s: speculative turn withdrawn (%s)", self._host.session_id, reason)
+        logger.debug("Duplex session %s: speculative turn withdrawn (%s)", self._host.fence.session_id, reason)
 
     async def maybe_start_committed_turn(
         self,
@@ -380,7 +378,7 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
                     reply.phase1_finished = True
                     reply.phase1_output = item.output
                     self._plugin.data_plane.close_stream(req_id)
-                    await self._host.release_owned_request(stage_id=reply.main_stage_id, request_id=req_id, abort=False)
+                    await self._release(req_id, abort=False)
                     await self._advance(reply)
                 return True
             if reply.held:
@@ -409,7 +407,7 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
                 judge_id, reply.judge_request_id = reply.judge_request_id, None
                 if judge_id is not None:
                     self._plugin.unmark_stage0_only_request(judge_id)
-                    await self._host.release_owned_request(stage_id=0, request_id=judge_id, abort=False)
+                    await self._release(judge_id, abort=False)
             return True
         if kind == "speculative_judge_error":
             if reply is not None and reply.held and payload.get("request_id") == reply.judge_request_id:
@@ -450,7 +448,7 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
         # now serves the released response, unless a newer turn replaced it.
         logger.warning("Released speculative main turn failed: %s", exc)
         self._host.fail_active_response("main_failed", f"Duplex turn failed: {exc}", request_id=request_id)
-        await self._host.release_owned_request(stage_id=0, request_id=request_id, abort=True)
+        await self._release(request_id, abort=True)
 
     async def cancel_all(self, *, abort: bool = True) -> None:
         reply = self._reply
@@ -478,11 +476,7 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
             if snapshot_payload is None or snapshot_bytes <= 0:
                 return None
             payload = snapshot_payload
-            fence = DuplexFence(
-                session_id=self._host.session_id,
-                epoch=self._host.epoch,
-                turn_id=self._host.turn_id,
-            )
+            fence = self._host.fence
             prompt_session = self._host.build_prompt_session()
         else:
             assert committed_payload is not None and fence is not None and prompt_session is not None
@@ -494,49 +488,37 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
         is_think_phase = self._options.think_first and wants_audio
         default_sampling = self._host.default_sampling_params()
 
-        system_prompt = ""
-        turn_messages: list[dict[str, object]] = []
-        turn_audios: list[tuple[object, int]] = []
+        prepared = self._plugin.prepare_prompt_config(
+            dict(prompt_session), state=self._state, payload=dict(payload), bind_history=not held
+        )
+        system_prompt, turn_messages, turn_audios = self._plugin.resolve_turn(
+            prepared, runtime_config=self._host.runtime_config(), payload=payload
+        )
+        tag = "think" if is_think_phase and not held else "spec"
+        main_req_id = duplex_resource_request_id(fence, f"{tag}-turn{fence.turn_id}-{uuid.uuid4().hex[:8]}")
         if is_think_phase:
-            prepared = self._plugin.prepare_prompt_config(
-                dict(prompt_session), state=self._state, payload=dict(payload), bind_history=not held
+            main_prompt = build_think_prompt(turn_messages, audios=turn_audios, system_prompt=system_prompt)
+            main_sampling = _stage0_sampling(
+                default_sampling,
+                max_tokens=self._options.think_max_tokens,
+                stop=["</think>"],
+                stop_token_ids=list(STEP_AUDIO_TEXT_STOP_TOKEN_IDS),
+                skip_special_tokens=False,
+                output_kind=RequestOutputKind.FINAL_ONLY,
             )
-            main_prompt, main_sampling, system_prompt, turn_messages, turn_audios = self._build_think_phase_request(
-                prepared, payload
-            )
-            tag = "spec" if held else "think"
-            main_req_id = duplex_resource_request_id(fence, f"{tag}-turn{fence.turn_id}-{uuid.uuid4().hex[:8]}")
-            main_stage_id, main_final = 0, 0
+            main_final = 0
             self._plugin.mark_stage0_only_request(main_req_id)
+            self._plugin.data_plane.begin_request(main_req_id, starts_in_think=True)
         else:
-            main_req_id = duplex_resource_request_id(fence, f"spec-turn{fence.turn_id}-{uuid.uuid4().hex[:8]}")
-            prepared = self._plugin.prepare_prompt_config(
-                dict(prompt_session), state=self._state, payload=dict(payload), bind_history=not held
+            main_prompt = self._plugin.build_reply_prompt(
+                main_req_id,
+                system_prompt=system_prompt,
+                messages=turn_messages,
+                audios=turn_audios,
+                wants_audio=wants_audio,
             )
-            plan = await self._plugin.prepare_append_plan(
-                request_id=main_req_id,
-                fence=fence,
-                session_config=prepared,
-                runtime_config=self._host.runtime_config(),
-                seq=self._host.input_seq,
-                turn_seq=0,
-                payload=payload,
-                final=True,
-                sampling_params=default_sampling[0] if default_sampling else None,
-            )
-            if not self._host.is_open or self._host.epoch != fence.epoch or self._reply is not None:
-                self._plugin.data_plane.close_stream(main_req_id)
-                self._plugin.unmark_stage0_only_request(main_req_id)
-                return None
-            main_prompt = plan.prompt
-            main_stage_id = 0
             main_final = (self._host.stage_count - 1) if wants_audio else 0
             main_sampling = default_sampling
-            if not wants_audio:
-                self._plugin.mark_stage0_only_request(main_req_id)
-
-        if is_think_phase:
-            self._plugin.data_plane.begin_request(main_req_id, starts_in_think=True)
 
         # Register _reply before submitting so an early orchestrator-loop stage failure
         # or concurrent close/barge-in sees the in-flight request immediately.
@@ -550,7 +532,6 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
             snapshot_payload=dict(snapshot_payload) if snapshot_payload is not None else None,
             main_request_id=main_req_id,
             initial_request_id=main_req_id,
-            main_stage_id=main_stage_id,
         )
         self._reply = reply
 
@@ -558,7 +539,6 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
             await self._submit(
                 request_id=main_req_id,
                 fence=fence,
-                stage_id=main_stage_id,
                 final_stage_id=main_final,
                 sampling_params=main_sampling,
                 prompt=main_prompt,
@@ -573,7 +553,7 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
                 # The detector falls back to a plain commit once judge_timeout_ms passes.
                 logger.warning("Speculative main turn submission failed; withdrawing", exc_info=True)
             else:
-                if self._host.is_open and self._host.epoch == fence.epoch:
+                if self._host.is_open and self._host.fence.epoch == fence.epoch:
                     logger.warning("Committed turn submission failed: %s", exc, exc_info=True)
                     self._host.fail_active_response("turn_submit_failed", f"Duplex turn submission failed: {exc}")
                 raise _CommittedTurnSubmitError from exc
@@ -621,7 +601,6 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
             await self._submit(
                 request_id=judge_req_id,
                 fence=reply.fence,
-                stage_id=0,
                 final_stage_id=0,
                 sampling_params=judge_sampling,
                 prompt=judge_prompt,
@@ -654,7 +633,7 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
             # After the reply has started: the judge's abort RPC must not delay first audio.
             if judge_id is not None:
                 self._plugin.unmark_stage0_only_request(judge_id)
-                await self._host.release_owned_request(stage_id=0, request_id=judge_id, abort=not reply.judge_decided)
+                await self._release(judge_id, abort=not reply.judge_decided)
 
     async def _start_released_reply(self, reply: _Reply, reason: str, *, detector_reset: bool) -> None:
         if not self._is_live_reply(reply):
@@ -675,17 +654,17 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
         )
 
         if reply.is_think_phase:
-            logger.debug("Duplex session %s: released held Think-First reply (%s)", self._host.session_id, reason)
+            logger.debug("Duplex session %s: released held Think-First reply (%s)", self._host.fence.session_id, reason)
             await self._advance(reply)
             return
 
         buffered, reply.held_outputs = list(reply.held_outputs), []
         self._reply = None
         for item in buffered:
-            if not self._host.is_open or self._host.epoch != reply.fence.epoch:
+            if not self._host.is_open or self._host.fence.epoch != reply.fence.epoch:
                 return
             await self._host.emit_subrequest_output(item, suppress_end_of_turn=False)
-        logger.debug("Duplex session %s: released held reply (%s)", self._host.session_id, reason)
+        logger.debug("Duplex session %s: released held reply (%s)", self._host.fence.session_id, reason)
 
     async def _advance(self, reply: _Reply) -> None:
         """Move a released Think-First reply to its next step.
@@ -740,49 +719,19 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
             req_id, reply.main_request_id = reply.main_request_id, None
             self._plugin.data_plane.close_stream(req_id)
             self._plugin.unmark_stage0_only_request(req_id)
-            await self._host.release_owned_request(stage_id=reply.main_stage_id, request_id=req_id, abort=abort)
+            await self._release(req_id, abort=abort)
         if reply.judge_request_id is not None:
             judge_id, reply.judge_request_id = reply.judge_request_id, None
             self._plugin.unmark_stage0_only_request(judge_id)
-            await self._host.release_owned_request(
-                stage_id=0, request_id=judge_id, abort=abort and not reply.judge_decided
-            )
+            await self._release(judge_id, abort=abort and not reply.judge_decided)
         if reply.lead_in_request_id is not None:
             lead_id, reply.lead_in_request_id = reply.lead_in_request_id, None
             self._plugin.data_plane.close_stream(lead_id)
-            await self._host.release_owned_request(stage_id=0, request_id=lead_id, abort=abort)
+            await self._release(lead_id, abort=abort)
 
     # ------------------------------------------------------------------ #
     # Think-First Phase 1 / Lead-in / Phase 2 helpers                    #
     # ------------------------------------------------------------------ #
-
-    def _build_think_phase_request(
-        self, prepared_session: dict[str, object], payload: dict[str, object]
-    ) -> tuple[dict[str, object], tuple[object, ...], str, list[dict[str, object]], list[tuple[object, int]]]:
-        runtime_cfg = self._host.runtime_config()
-        system_prompt = str(
-            runtime_cfg.get("instructions")
-            or prepared_session.get("instructions")
-            or self._plugin.DEFAULT_SYSTEM_PROMPT
-        )
-        raw_msgs = prepared_session.get("_step_audio_messages")
-        raw_auds = prepared_session.get("_step_audio_audios")
-        messages = list(raw_msgs) if isinstance(raw_msgs, Sequence) else []
-        audios = list(raw_auds) if isinstance(raw_auds, Sequence) else []
-        if not messages and payload.get("audio"):
-            audios.append((self._plugin.decode_pcm_f32(payload), self._plugin.INPUT_SAMPLE_RATE_HZ))
-            messages.append({"role": "user", "content": [{"type": "audio"}]})
-
-        think_prompt = build_think_prompt(messages, audios=audios, system_prompt=system_prompt)
-        think_sampling = _stage0_sampling(
-            self._host.default_sampling_params(),
-            max_tokens=self._options.think_max_tokens,
-            stop=["</think>"],
-            stop_token_ids=list(STEP_AUDIO_TEXT_STOP_TOKEN_IDS),
-            skip_special_tokens=False,
-            output_kind=RequestOutputKind.FINAL_ONLY,
-        )
-        return think_prompt, think_sampling, system_prompt, messages, audios
 
     async def _start_lead_in(self, reply: _Reply) -> None:
         if not reply.turn_messages:
@@ -807,7 +756,6 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
             await self._submit(
                 request_id=lead_req_id,
                 fence=reply.fence,
-                stage_id=0,
                 final_stage_id=self._host.stage_count - 1,
                 sampling_params=lead_sampling,
                 prompt=lead_prompt,
@@ -820,7 +768,7 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
             return
         if not self._is_live_reply(reply) or reply.lead_in_request_id != lead_req_id:
             self._plugin.data_plane.close_stream(lead_req_id)
-            await self._host.release_owned_request(stage_id=0, request_id=lead_req_id, abort=True)
+            await self._release(lead_req_id, abort=True)
 
     async def _handle_lead_in_output(self, reply: _Reply, item: StageOutput) -> None:
         if not self._is_live_reply(reply) or item.request_id != reply.lead_in_request_id:
@@ -863,7 +811,7 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
             reply.lead_in_timer.cancel()
             reply.lead_in_timer = None
         self._plugin.data_plane.close_stream(lead_id)
-        await self._host.release_owned_request(stage_id=0, request_id=lead_id, abort=True)
+        await self._release(lead_id, abort=True)
 
     async def _close_finished_lead_in(self, reply: _Reply) -> None:
         lead_id = reply.lead_in_request_id
@@ -871,7 +819,7 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
             return
         reply.lead_in_request_id = None
         self._plugin.data_plane.close_stream(lead_id)
-        await self._host.release_owned_request(stage_id=0, request_id=lead_id, abort=False)
+        await self._release(lead_id, abort=False)
         self._host.ensure_assistant_text_separator()
 
     async def _submit_phase2(self, reply: _Reply, phase1_output: object) -> None:
@@ -882,10 +830,6 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
             )
             return
         thought = _extract_completion_text(phase1_output)
-        self._state.active_system_prompt = reply.system_prompt
-        self._state.active_turn_messages = list(reply.turn_messages)
-        self._state.active_turn_audios = list(reply.turn_audios)
-        self._state.active_turn_thought = thought
         phase2_req_id = duplex_resource_request_id(
             reply.fence, f"answer-turn{reply.fence.turn_id}-{uuid.uuid4().hex[:8]}"
         )
@@ -908,7 +852,6 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
             await self._submit(
                 request_id=phase2_req_id,
                 fence=reply.fence,
-                stage_id=0,
                 final_stage_id=self._host.stage_count - 1,
                 sampling_params=spoken_sampling,
                 prompt=phase2_prompt,
@@ -928,28 +871,26 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
         *,
         request_id: str,
         fence: DuplexFence,
-        stage_id: int,
         final_stage_id: int,
         sampling_params: tuple[object, ...],
         prompt: dict[str, object],
         timeout_s: float | None = _SUBMIT_TIMEOUT_S,
         bind_active_response: bool = False,
     ) -> None:
-        req_ctx = DuplexStageRequestContext(
-            request_id=request_id,
-            session_id=self._host.session_id,
-            fence=fence,
-            stage_id=stage_id,
-            final_stage_id=final_stage_id,
-            config_generation=self._host.config_generation,
-            sampling_params=sampling_params,
-        )
+        # Every duplex_v0 request (main, judge, lead-in, Phase 2) enters at Stage 0.
         await self._host.submit_owned_request(
-            req_ctx,
-            prompt,
+            request_id=request_id,
+            fence=fence,
+            stage_id=0,
+            final_stage_id=final_stage_id,
+            sampling_params=sampling_params,
+            prompt=prompt,
             timeout_s=timeout_s,
             bind_active_response=bind_active_response,
         )
+
+    async def _release(self, request_id: str, *, abort: bool) -> bool:
+        return await self._host.release_owned_request(stage_id=0, request_id=request_id, abort=abort)
 
 
 __all__ = ["DuplexV0TurnOrchestrator"]

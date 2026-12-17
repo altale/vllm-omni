@@ -37,13 +37,15 @@ from vllm_omni.engine.duplex.session.owned_requests import submit_owned_request
 from vllm_omni.engine.serialization import serialize_additional_information
 from vllm_omni.model_executor.models.duplex_v0 import (
     FRAME_SAMPLES,
-    DuplexV0DataPlane,
+    TurnAction,
+)
+from vllm_omni.model_executor.models.duplex_v0.data_plane import DuplexV0DataPlane
+from vllm_omni.model_executor.models.duplex_v0.plugin import (
     DuplexV0Options,
     DuplexV0PcmBuffer,
     DuplexV0Plugin,
-    TurnAction,
+    _cap_audio_turns,
 )
-from vllm_omni.model_executor.models.duplex_v0.plugin import _cap_audio_turns
 from vllm_omni.model_executor.models.duplex_v0.prompts import (
     build_judge_prompt,
     build_lead_in_prompt,

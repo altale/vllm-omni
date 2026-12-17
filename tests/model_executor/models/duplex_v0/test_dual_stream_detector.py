@@ -15,11 +15,13 @@ from vllm_omni.model_executor.models.duplex_v0 import (
     FRAME_MS,
     FRAME_SAMPLES,
     SAMPLE_RATE_HZ,
+    TurnAction,
+    TurnPrediction,
+)
+from vllm_omni.model_executor.models.duplex_v0.detector import (
     AssistantAudioAligner,
     DuplexV0DetectorConfig,
     DuplexV0TurnDetector,
-    TurnAction,
-    TurnPrediction,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]

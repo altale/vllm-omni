@@ -11,8 +11,8 @@ from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
 from vllm_omni.config.stage_config import load_deploy_config, merge_pipeline_deploy
 from vllm_omni.engine.duplex.plugin import load_duplex_plugin
-from vllm_omni.model_executor.models.duplex_v0 import DuplexV0Plugin
 from vllm_omni.model_executor.models.duplex_v0.pipeline import DUPLEX_V0_PIPELINE
+from vllm_omni.model_executor.models.duplex_v0.plugin import DuplexV0Plugin
 from vllm_omni.model_executor.models.step_audio2.pipeline import STEP_AUDIO2_PIPELINE
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]

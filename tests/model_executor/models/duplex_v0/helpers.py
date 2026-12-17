@@ -30,10 +30,10 @@ from vllm_omni.engine.duplex.session.manager import DuplexSessionManager
 from vllm_omni.model_executor.models.duplex_v0 import (
     FRAME_SAMPLES,
     SAMPLE_RATE_HZ,
-    DuplexV0Plugin,
     TurnAction,
     TurnPrediction,
 )
+from vllm_omni.model_executor.models.duplex_v0.plugin import DuplexV0Plugin
 from vllm_omni.outputs import OmniRequestOutput
 
 START_ACTIONS: tuple[TurnAction, ...] = (

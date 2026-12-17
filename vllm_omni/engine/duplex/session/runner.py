@@ -75,6 +75,7 @@ from vllm_omni.engine.duplex.config import (
     resolve_tool_result_timeout_s,
 )
 from vllm_omni.engine.duplex.contracts import (
+    DuplexFence,
     DuplexOutputContext,
     DuplexOutputDecision,
     DuplexStagePort,
@@ -4686,28 +4687,12 @@ class _RunnerOrchestrationHost(DuplexTurnOrchestrationHost):
         self._runner = runner
 
     @property
-    def session_id(self) -> str:
-        return self._runner.session.session_id
+    def fence(self) -> DuplexFence:
+        return self._runner.session.fence
 
     @property
     def is_open(self) -> bool:
         return not self._runner.run.closing and self._runner.session.state == DuplexSessionState.OPEN
-
-    @property
-    def epoch(self) -> int:
-        return self._runner.session.epoch
-
-    @property
-    def turn_id(self) -> int:
-        return self._runner.session.turn_id
-
-    @property
-    def input_seq(self) -> int:
-        return self._runner.session.input_seq
-
-    @property
-    def config_generation(self) -> int:
-        return self._runner.session.config_generation
 
     @property
     def stage_count(self) -> int:
@@ -4756,18 +4741,32 @@ class _RunnerOrchestrationHost(DuplexTurnOrchestrationHost):
 
     async def submit_owned_request(
         self,
-        context: DuplexStageRequestContext,
-        prompt: dict[str, object],
         *,
+        request_id: str,
+        fence: DuplexFence,
+        stage_id: int,
+        final_stage_id: int,
+        sampling_params: tuple[object, ...],
+        prompt: dict[str, object],
         timeout_s: float | None = None,
         bind_active_response: bool = False,
     ) -> None:
+        session = self._runner.session
+        context = DuplexStageRequestContext(
+            request_id=request_id,
+            session_id=session.session_id,
+            fence=fence,
+            stage_id=stage_id,
+            final_stage_id=final_stage_id,
+            config_generation=session.config_generation,
+            sampling_params=sampling_params,
+        )
         if not bind_active_response:
             await submit_owned_request(self._runner.ctx, context, prompt, timeout_s=timeout_s)
             return
         # Bind before submitting: the mailbox can deliver the first output while
         # submit() is still awaited, and it must match the active request.
-        session, run = self._runner.session, self._runner.run
+        run = self._runner.run
         previous = (session.active_request_id, run.stream_request_id)
         session.bind_request(context.request_id)
         run.stream_request_id = context.request_id
