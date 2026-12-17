@@ -36,19 +36,23 @@ from vllm_omni.engine.duplex.contracts import (
     DuplexFence,
     DuplexOutputContext,
     DuplexOutputDecision,
+    DuplexStageRequestContext,
     ToolCallAbandonReason,
     abandoned_tool_call_notice,
 )
 
 if TYPE_CHECKING:
+    import numpy as np
     from vllm.config import ModelConfig
 
     from vllm_omni.config.omni_config import StageConfigType
     from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig, PipelineConfig
+    from vllm_omni.engine.duplex.session.context import StageOutput
     from vllm_omni.engine.duplex.session.context_ledger import DuplexContextLedger
     from vllm_omni.engine.duplex.session.history_calibration import HistoryCalibrationPolicy
     from vllm_omni.engine.duplex.session.history_snapshot import DuplexHistorySnapshot
     from vllm_omni.engine.duplex.session.tool_calls import ToolCallAbandonment, ToolCallOrigin, ToolCallSettlement
+    from vllm_omni.engine.duplex.turn_detection import TurnDetectionResult, TurnDetectionSegment
 
 
 logger = init_logger(__name__)
@@ -221,6 +225,215 @@ class PcmAppendBuffer(ABC):
         """
         del operation_id, chunk_period_ms
         return None
+
+    def snapshot(self) -> tuple[dict[str, object] | None, int]:
+        """Non-destructively snapshot pending PCM for a speculative turn.
+
+        Returns ``(payload, byte_count)``; default buffers do not support
+        speculative snapshots and return ``(None, 0)``.
+        """
+        return None, 0
+
+    def prepend(self, raw_pcm: bytes) -> int:
+        """Prepend raw PCM bytes ahead of pending audio (e.g. false-start merge).
+
+        Returns the net change in ``pending_byte_count`` (may be less than
+        ``len(raw_pcm)`` if the buffer enforces a maximum retention window).
+        """
+        del raw_pcm
+        return 0
+
+
+class DuplexTurnOrchestrationHost(ABC):
+    """Narrow host seam exposed by ``DuplexSessionRunner`` to a plugin-owned ``DuplexTurnOrchestrator``.
+
+    Keeps session resource ownership, stage submission/cleanup, history mutation,
+    and input byte accounting inside the runner rather than exposing runner internals.
+    """
+
+    @property
+    @abstractmethod
+    def session_id(self) -> str: ...
+
+    @property
+    @abstractmethod
+    def is_open(self) -> bool: ...
+
+    @property
+    @abstractmethod
+    def epoch(self) -> int: ...
+
+    @property
+    @abstractmethod
+    def turn_id(self) -> int: ...
+
+    @property
+    @abstractmethod
+    def input_seq(self) -> int: ...
+
+    @property
+    @abstractmethod
+    def config_generation(self) -> int: ...
+
+    @property
+    @abstractmethod
+    def stage_count(self) -> int: ...
+
+    @property
+    @abstractmethod
+    def response_in_progress(self) -> bool: ...
+
+    @abstractmethod
+    def runtime_config(self) -> dict[str, object]: ...
+
+    @abstractmethod
+    def default_sampling_params(self) -> tuple[object, ...]: ...
+
+    @abstractmethod
+    def build_prompt_session(self) -> dict[str, object]: ...
+
+    @abstractmethod
+    def playback_stats(self, response_id: str | None) -> tuple[int, int]: ...
+
+    @abstractmethod
+    def snapshot_audio(self) -> tuple[dict[str, object] | None, int]: ...
+
+    @abstractmethod
+    def post_internal(self, kind: str, payload: dict[str, object]) -> None: ...
+
+    @abstractmethod
+    async def submit_owned_request(
+        self,
+        context: DuplexStageRequestContext,
+        prompt: dict[str, object],
+        *,
+        timeout_s: float | None = None,
+        bind_active_response: bool = False,
+    ) -> None: ...
+
+    @abstractmethod
+    async def release_owned_request(
+        self,
+        *,
+        stage_id: int,
+        request_id: str,
+        abort: bool = True,
+        timeout_s: float = 2.0,
+    ) -> bool: ...
+
+    @abstractmethod
+    def open_active_response(self, request_id: str) -> str: ...
+
+    @abstractmethod
+    def commit_released_snapshot(
+        self,
+        snapshot_payload: dict[str, object],
+        request_id: str,
+    ) -> tuple[str, object | None]: ...
+
+    @abstractmethod
+    async def emit_subrequest_output(self, item: StageOutput, *, suppress_end_of_turn: bool = False) -> None: ...
+
+    @abstractmethod
+    def ensure_assistant_text_separator(self) -> None: ...
+
+    @abstractmethod
+    def fail_active_response(self, code: str, message: str) -> None: ...
+
+    @abstractmethod
+    def rollback_user_turn_for_response(self, response_id: str | None) -> bytes: ...
+
+    @abstractmethod
+    def restore_audio_bytes(self, raw_pcm: bytes) -> bool: ...
+
+    @abstractmethod
+    def trim_interrupted_assistant_word(self, response_id: str | None) -> bool: ...
+
+
+class DuplexTurnOrchestrator(ABC):
+    """Optional plugin-owned turn orchestrator (owns dual-stream detection & multi-phase turns)."""
+
+    @property
+    def is_held(self) -> bool:
+        return False
+
+    async def detect_input_audio(
+        self, audio: str | bytes, *, fmt: str, sample_rate_hz: int | None
+    ) -> list[TurnDetectionSegment] | None:
+        del audio, fmt, sample_rate_hz
+        return None
+
+    def on_assistant_audio(self, pcm_f32: np.ndarray, sample_rate_hz: int) -> None:
+        del pcm_f32, sample_rate_hz
+
+    def on_playback_ack(self, *, played_ms: int, response_id: str | None) -> None:
+        del played_ms, response_id
+
+    def on_response_started(self, response_id: str) -> None:
+        del response_id
+
+    def on_response_ended(self, *, playback_active: bool) -> None:
+        del playback_active
+
+    def on_playback_settled(self) -> None:
+        return None
+
+    def on_reply_cleared(self) -> None:
+        return None
+
+    def reset_turn_detection(self) -> None:
+        return None
+
+    def on_stage_output_orchestrator(self, *, request_id: str, stage_id: int, output: object, finished: bool) -> bool:
+        del request_id, stage_id, output, finished
+        return False
+
+    def on_stage_failure_orchestrator(self, *, request_id: str | None, exc: BaseException) -> bool:
+        del request_id, exc
+        return False
+
+    async def handle_stage_output(self, item: StageOutput) -> bool:
+        del item
+        return False
+
+    async def handle_internal(self, kind: str, payload: dict[str, object]) -> bool:
+        del kind, payload
+        return False
+
+    async def on_detection_step(self, vad_result: TurnDetectionResult | None) -> None:
+        del vad_result
+
+    async def on_detection_idle(self, vad_result: TurnDetectionResult | None) -> None:
+        del vad_result
+
+    async def maybe_start_committed_turn(
+        self,
+        payload: dict[str, object],
+        *,
+        fence: DuplexFence,
+    ) -> tuple[bool, str | None]:
+        """Optionally intercept a committed turn.
+
+        Returns ``(handled, response_id)``: when ``handled`` is ``True`` the
+        runner will not fall through to the default ``_start_append`` path
+        (even if ``response_id`` is ``None`` due to a handled submission failure).
+        """
+        del payload, fence
+        return False, None
+
+    async def before_barge_in(self, *, response_id: str | None, reason: str) -> tuple[bool, int | None]:
+        del response_id, reason
+        return False, None
+
+    def after_barge_in(self, *, response_id: str | None, reason: str, prepend_barge_audio: object) -> None:
+        del response_id, reason, prepend_barge_audio
+
+    async def withdraw_held(self, reason: str) -> None:
+        """Withdraw only a held speculative draft (never cancelling a released/playing reply)."""
+        del reason
+
+    async def cancel_all(self, *, abort: bool = True) -> None:
+        del abort
 
 
 class DuplexModelSessionState(ABC):
@@ -649,6 +862,22 @@ class DuplexModelPlugin(ABC):
         """Validate server-owned model options before accepting sessions."""
         if runtime_config.model_custom_options:
             raise DuplexRuntimeConfigError(f"{self.plugin_id} does not support model_custom_options")
+
+    def create_turn_orchestrator(
+        self,
+        host: DuplexTurnOrchestrationHost,
+        *,
+        session_config: DuplexSessionConfig,
+        runtime_config: Mapping[str, object],
+        state: DuplexModelSessionState,
+    ) -> DuplexTurnOrchestrator | None:
+        """Optionally supply a model-owned turn orchestrator for one session.
+
+        Returning ``None`` keeps the runner's standard single-request turn lifecycle
+        and framework VAD detectors.
+        """
+        del host, session_config, runtime_config, state
+        return None
 
     def input_stage_id(self, payload: object) -> int:
         """Select the entry stage for one append before reserving its request."""
@@ -1488,6 +1717,8 @@ __all__ = [
     "DuplexModelPlugin",
     "DuplexModelSessionState",
     "DuplexRuntimeConfigError",
+    "DuplexTurnOrchestrationHost",
+    "DuplexTurnOrchestrator",
     "EncodeAudio",
     "PcmAppendBuffer",
     "PcmAppendReservation",

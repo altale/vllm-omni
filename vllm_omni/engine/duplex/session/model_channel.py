@@ -265,6 +265,8 @@ class ModelChannel:
         silence_continuation_enabled: Callable[[], bool] = lambda: False,
         abort_request: Callable[..., Awaitable[None]],
         rearm_playback_deferred_silence: Callable[[], None] = lambda: None,
+        on_assistant_audio: Callable[[object, int], None] | None = None,
+        on_response_ended: Callable[[], None] | None = None,
     ) -> None:
         self._ctx = ctx
         self._out = out
@@ -281,6 +283,8 @@ class ModelChannel:
         self._playback_boundaries: deque[_PlaybackBoundary] = deque()
         self._reported_compacted_seq = 0
         self._ledger_epoch: int | None = None
+        self._on_assistant_audio = on_assistant_audio
+        self._on_response_ended = on_response_ended
         self._input_transcriptions: dict[str, CommittedInputContinuation] = {}
         self._deferred_text_listen: tuple[int, dict[str, object]] | None = None
 
@@ -1808,6 +1812,36 @@ class ModelChannel:
         if updated_runtime is not None:
             session.replace_runtime_config(copy.deepcopy(updated_runtime))
 
+    async def emit_subrequest_output(
+        self,
+        item: StageOutput,
+        *,
+        suppress_end_of_turn: bool = False,
+    ) -> None:
+        """Project and emit one sub-request output (e.g. Lead-in) under the active response."""
+        session = self._ctx.session
+        if session.state == DuplexSessionState.CLOSED or self._ctx.run.closing:
+            return
+        expected_epoch = item.context.identity.fence.epoch
+        if session.epoch != expected_epoch:
+            return
+        engine_output = self._build_stage_output(item)
+        drain_result = {"data_plane_outputs": [engine_output]}
+        context = self._runtime_data_plane_context()
+        if isinstance(context, DuplexDataPlaneContext) and item.context.model_turn_id is not None:
+            context = replace(context, model_turn_id=item.context.model_turn_id)
+        for model_result in self._ctx.plugin.data_plane.project(drain_result, context=context):
+            if suppress_end_of_turn:
+                model_result = dict(model_result, end_of_turn=False, audio_complete=False)
+            close_reason, _ = await self._send_one_model_output_event(
+                model_result,
+                expected_epoch=expected_epoch,
+                allow_subrequest=True,
+            )
+            if close_reason is not None:
+                await self._close_from_runtime(close_reason)
+                return
+
     async def _send_one_model_output_event(
         self,
         model_result: dict[str, object],
@@ -1815,6 +1849,7 @@ class ModelChannel:
         expected_epoch: int | None = None,
         replaying_listen: bool = False,
         stage_turn_id: int | None = None,
+        allow_subrequest: bool = False,
     ) -> tuple[str | None, bool]:
         session = self._ctx.session
         data_plane = self._ctx.plugin.data_plane
@@ -1831,7 +1866,8 @@ class ModelChannel:
         )
         stream_request_id = getattr(self._ctx.run, "stream_request_id", None)
         active_request_matches = (
-            session.active_request_id == data_plane_request_id
+            allow_subrequest
+            or session.active_request_id == data_plane_request_id
             or stream_request_id == data_plane_request_id
             or (auto_response and session.active_request_id is None)
         )
@@ -2017,6 +2053,8 @@ class ModelChannel:
                 whole_turn=True,
                 abort_prewarmed=model_result.get("abort_data_plane_request") is True,
             )
+            if self._on_response_ended is not None:
+                self._on_response_ended()
             return close_reason, emitted_response
         if (
             draining_response_id is None
@@ -2198,6 +2236,10 @@ class ModelChannel:
                 response_request_metrics=response_request_metrics,
             )
             self._out.emit(payload)
+            if self._on_assistant_audio is not None and has_audio:
+                raw_pcm = model_result.get("assistant_audio_pcm")
+                if raw_pcm is not None and isinstance(sample_rate_hz, int | float) and int(sample_rate_hz) > 0:
+                    self._on_assistant_audio(raw_pcm, int(sample_rate_hz))
         if session.perf is not None and mark_duration_ms is not None and isinstance(response_id, str):
             session.perf.record_audio(response_id=response_id, duration_ms=mark_duration_ms - previous_sent_ms)
         if self._ctx.run.closing:
@@ -2290,6 +2332,8 @@ class ModelChannel:
                 whole_turn=True,
                 abort_prewarmed=model_result.get("abort_data_plane_request") is True,
             )
+            if self._on_response_ended is not None:
+                self._on_response_ended()
         return close_reason, emitted_response
 
     def _settle_finished_response(self, session, response_id, *, should_commit: bool, committed_message) -> bool:

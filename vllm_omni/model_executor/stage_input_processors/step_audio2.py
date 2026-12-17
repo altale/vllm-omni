@@ -9,7 +9,8 @@ from vllm.inputs import TextPrompt
 from vllm.logger import init_logger
 
 from vllm_omni.data_entry_keys import CodesStruct, MetaStruct, OmniPayloadStruct
-from vllm_omni.engine import OmniEngineCoreRequest
+from vllm_omni.engine import AdditionalInformationPayload, OmniEngineCoreRequest
+from vllm_omni.engine.serialization import deserialize_additional_information
 from vllm_omni.inputs.data import OmniTokensPrompt
 from vllm_omni.model_executor.models.step_audio2.step_audio2_constants import (
     DEFAULT_STREAM_CONFIG,
@@ -33,6 +34,19 @@ def _ensure_list(x):
 # =========================
 # Async chunk processor
 # =========================
+
+
+def _skips_token2wav(info: object) -> bool:
+    # Decode only this entry: the payload is checked on every chunk.
+    if isinstance(info, AdditionalInformationPayload):
+        entry = info.entries.get("skip_token2wav")
+        if entry is None:
+            return False
+        info = AdditionalInformationPayload(entries={"skip_token2wav": entry})
+    skip = deserialize_additional_information(
+        info if isinstance(info, dict | AdditionalInformationPayload) else None
+    ).get("skip_token2wav")
+    return skip is True or (isinstance(skip, list | tuple) and bool(skip) and skip[0] is True)
 
 
 def thinker2token2wav_async_chunk(
@@ -75,6 +89,13 @@ def thinker2token2wav_async_chunk(
     audio_start = DEFAULT_TOKEN_CONFIG.audio_start
     audio_eos = DEFAULT_TOKEN_CONFIG.audio_eos
     finished = bool(is_finished or request.is_finished())
+
+    # Stage-0-only duplex requests (endpoint judge, Think-First Phase 1,
+    # text-only replies) mark ``skip_token2wav`` so they never write an orphan
+    # EOF payload into the Stage 0->1 connector. Engine-side requests carry an
+    # ``AdditionalInformationPayload``, not a dict.
+    if _skips_token2wav(getattr(request, "additional_information", None)):
+        return None
 
     # Only look at decode (generated) tokens — the prompt may contain
     # historical audio tokens from prior conversation turns.

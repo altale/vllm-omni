@@ -274,6 +274,16 @@ class TurnDetectionResult:
     #: Internal diagnostics, emitted on candidate evaluation and final commit only.
     semantic_decision: SemanticDecision | None = None
     commit_reason: Literal["semantic_complete", "silence_timeout"] | None = None
+    #: Optional explicit overlap action from a dual-stream controller
+    #: (``"barge_in"`` interrupts playback; ``"ack"`` / ``"listen"`` keeps playing).
+    overlap_action: Literal["barge_in", "ack", "listen"] | None = None
+    #: Optional speculative turn lifecycle signal (``"start"`` / ``"withdraw"`` / ``"release"``).
+    speculative_action: Literal["start", "withdraw", "release"] | None = None
+    speculative_release_reason: str | None = None
+    #: Base64 16 kHz float32 PCM onset frames buffered prior to a ``barge_in`` decision.
+    prepend_barge_audio: str | None = None
+    #: Optional controller action label for diagnostics (e.g. ``WAIT`` / ``START`` / ``STOP`` / ``BACKCHANNEL``).
+    controller_action: str | None = None
 
     def as_payload(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -750,6 +760,12 @@ def apply_turn_detection_result(payload: dict[str, object], result: TurnDetectio
         payload["audio_start_ms"] = result.audio_start_ms
     if result.audio_end_ms is not None and result.speech_stopped:
         payload["audio_end_ms"] = result.audio_end_ms
+    if result.overlap_action is not None:
+        payload["overlap_action"] = result.overlap_action
+    if result.prepend_barge_audio is not None:
+        payload["prepend_barge_audio"] = result.prepend_barge_audio
+    if result.controller_action is not None:
+        payload["controller_action"] = result.controller_action
 
 
 @dataclass

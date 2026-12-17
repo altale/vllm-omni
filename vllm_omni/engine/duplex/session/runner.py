@@ -28,7 +28,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import ExitStack
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from typing import TYPE_CHECKING, Literal, TypeVar, cast
 
@@ -78,6 +78,7 @@ from vllm_omni.engine.duplex.contracts import (
     DuplexOutputContext,
     DuplexOutputDecision,
     DuplexStagePort,
+    DuplexStageRequestContext,
 )
 from vllm_omni.engine.duplex.events import (
     DuplexEvent,
@@ -93,6 +94,8 @@ from vllm_omni.engine.duplex.events import (
 from vllm_omni.engine.duplex.plugin import (
     DuplexModelPlugin,
     DuplexModelSessionState,
+    DuplexTurnOrchestrationHost,
+    DuplexTurnOrchestrator,
     PcmAppendReservation,
     settle_response_runtime,
 )
@@ -137,6 +140,7 @@ from vllm_omni.engine.duplex.session.input_clock import (
 from vllm_omni.engine.duplex.session.lease import DuplexLeaseActivity
 from vllm_omni.engine.duplex.session.memory_runtime import SessionMemoryRuntime
 from vllm_omni.engine.duplex.session.model_channel import ModelChannel
+from vllm_omni.engine.duplex.session.owned_requests import release_owned_request, submit_owned_request
 from vllm_omni.engine.duplex.session.tool_calls import (
     LoopTimerScheduler,
     ToolCallAbandonment,
@@ -146,6 +150,7 @@ from vllm_omni.engine.duplex.session.tool_calls import (
 )
 from vllm_omni.engine.duplex.turn_detection import (
     TurnDetectionResult,
+    apply_turn_detection_result,
 )
 from vllm_omni.metrics.stats import StageRequestStats
 from vllm_omni.protocol.duplex import CONVERTIBLE_INPUT_FORMATS, convert_input_audio_with_rate
@@ -390,6 +395,8 @@ class DuplexSessionRunner:
             silence_continuation_enabled=self._silence_continuation_enabled,
             abort_request=self._abort_request_background,
             rearm_playback_deferred_silence=self._maybe_rearm_playback_deferred_silence,
+            on_assistant_audio=self._on_assistant_audio,
+            on_response_ended=self._on_response_ended,
         )
         self.control = SessionControl(
             self.ctx,
@@ -397,6 +404,14 @@ class DuplexSessionRunner:
             self.model,
             wait_for_append_tail=self._wait_for_append_tail,
         )
+        self.turn_orchestrator: DuplexTurnOrchestrator | None = plugin.create_turn_orchestrator(
+            _RunnerOrchestrationHost(self),
+            session_config=session.config,
+            runtime_config=session.runtime_config,
+            state=self.model_state,
+        )
+        #: ``(response_id, user_item_id, audio_payload)`` scoped to the response it opened.
+        self._last_committed_user_turn: tuple[str | None, str | None, dict[str, object] | None] = (None, None, None)
         self._resident_stage0_segments = 0
         self._resident_tts_drained_at_turn: int | None = 0
         #: Unit tracking of an input-clocked session (``extra_body.clock == "input"``,
@@ -529,6 +544,13 @@ class DuplexSessionRunner:
             # Marked here, not on the mailbox: forwarded outputs never reach it.
             perf.mark_handled(context.perf_chunks)
         if self.memory.on_output(request_id, output, finished=context.segment_finished):
+            return True
+        if self.turn_orchestrator is not None and self.turn_orchestrator.on_stage_output_orchestrator(
+            request_id=request_id,
+            stage_id=stage_id,
+            output=output,
+            finished=context.segment_finished,
+        ):
             return True
         if self.model.is_input_transcription(request_id):
             self._mailbox.put_nowait(
@@ -907,6 +929,10 @@ class DuplexSessionRunner:
         """
         if self.memory.on_error(request_id, exc):
             return
+        if self.turn_orchestrator is not None and self.turn_orchestrator.on_stage_failure_orchestrator(
+            request_id=request_id, exc=exc
+        ):
+            return
         session = self.session
         if session.state == DuplexSessionState.CLOSED:
             return
@@ -1027,6 +1053,10 @@ class DuplexSessionRunner:
         self.model_state.clear_committed_audio()
         await self.tasks.cancel_append_tasks()
         self.model.cancel_data_plane_stream()
+        self._last_committed_user_turn = (None, None, None)
+        if self.turn_orchestrator is not None:
+            await self.turn_orchestrator.cancel_all(abort=True)
+            self.turn_orchestrator.on_reply_cleared()
         await self._cancel_active_response(self.tasks.active_response_task, reason=reason, notify=False)
         self.tasks.active_response_task = None
         self._cleanup_duplex_session_state()
@@ -1066,6 +1096,10 @@ class DuplexSessionRunner:
                 self.run.closed_deferred = True
         await self.tasks.cancel_append_tasks()
         self.model.cancel_data_plane_stream()
+        self._last_committed_user_turn = (None, None, None)
+        if self.turn_orchestrator is not None:
+            await self.turn_orchestrator.cancel_all(abort=True)
+            self.turn_orchestrator.on_reply_cleared()
         active_response_task = self.tasks.active_response_task
         if active_response_task is not None and not active_response_task.done():
             active_response_task.cancel()
@@ -1084,6 +1118,10 @@ class DuplexSessionRunner:
         self.run.closed_emitted = True
         await self.tasks.cancel_append_tasks()
         self.model.cancel_data_plane_stream()
+        self._last_committed_user_turn = (None, None, None)
+        if self.turn_orchestrator is not None:
+            await self.turn_orchestrator.cancel_all(abort=True)
+            self.turn_orchestrator.on_reply_cleared()
         active_response_task = self.tasks.active_response_task
         if active_response_task is not None and not active_response_task.done():
             active_response_task.cancel()
@@ -1174,6 +1212,8 @@ class DuplexSessionRunner:
                 self._note_resident_stage0_end(item.request_id, item.context, forwarded=False)
             if self.model.is_input_transcription(item.request_id) and not await self._wait_for_append_tail():
                 await self.model.finish_input_transcription(item, abandon=True)
+                return
+            if self.turn_orchestrator is not None and await self.turn_orchestrator.handle_stage_output(item):
                 return
             remaining_input = await self.model.on_stage_output_item(item)
             if remaining_input is not None:
@@ -1285,6 +1325,8 @@ class DuplexSessionRunner:
                             processed["response_id"] = self.session.active_response_id
                 self.emit(processed)
             return
+        if self.turn_orchestrator is not None and await self.turn_orchestrator.handle_internal(item.kind, item.payload):
+            return
         if item.kind == "stage_metrics":
             stage_metrics = item.payload.get("stage_metrics")
             if isinstance(stage_metrics, Mapping):
@@ -1378,6 +1420,7 @@ class DuplexSessionRunner:
         elif event_type in {"input_audio_buffer.commit", "input.commit", "response.create"}:
             await self._on_commit(payload)
         elif event_type == "playback.ack":
+            self._forward_playback_ack_to_orchestrator(payload)
             events = playback_ledger.apply_playback_ack(
                 self.session,
                 payload,
@@ -1387,6 +1430,10 @@ class DuplexSessionRunner:
             self._settle_playback_committed_answer(events)
             self.model.prune_submitted_unit_ledger()
             self._maybe_rearm_playback_deferred_silence()
+            if self.session.active_response_id is None and not helpers.assistant_playback_active(self.session):
+                self._last_committed_user_turn = (None, None, None)
+                if self.turn_orchestrator is not None:
+                    self.turn_orchestrator.on_playback_settled()
         elif event_type in _CANCEL_EVENTS:
             await self._on_cancel(payload)
         elif event_type == "turn.signal":
@@ -1459,11 +1506,15 @@ class DuplexSessionRunner:
             self._emit_events(resolved.events)
             if resolved.reset_vad:
                 self.control.reset_vad()
+                if self.turn_orchestrator is not None:
+                    self.turn_orchestrator.reset_turn_detection()
             if resolved.payload is not None:
                 await self._on_commit(resolved.payload)
         elif isinstance(command, CreateResponse):
             await self._on_commit(command.payload())
         elif isinstance(command, ClearInput):
+            if self.turn_orchestrator is not None and self.turn_orchestrator.is_held:
+                await self.turn_orchestrator.withdraw_held("input_cleared")
             self._on_clear_input()
         elif isinstance(command, CancelResponse):
             control = resolve_cancel_response(projector, command)
@@ -1505,9 +1556,11 @@ class DuplexSessionRunner:
             await self.control.on_session_update(dict(command.patch), realtime_event_id=command.event_id)
             self._maybe_rearm_playback_deferred_silence()
         elif isinstance(command, AckPlayback):
+            ack_payload = command.payload()
+            self._forward_playback_ack_to_orchestrator(ack_payload)
             events = playback_ledger.apply_playback_ack(
                 self.session,
-                command.payload(),
+                ack_payload,
                 require_audio_complete=self.ctx.history_calibration is not None,
             )
             self._emit_events(events)
@@ -1516,6 +1569,10 @@ class DuplexSessionRunner:
             self._settle_playback_committed_answer(events)
             self.model.prune_submitted_unit_ledger()
             self._maybe_rearm_playback_deferred_silence()
+            if self.session.active_response_id is None and not helpers.assistant_playback_active(self.session):
+                self._last_committed_user_turn = (None, None, None)
+                if self.turn_orchestrator is not None:
+                    self.turn_orchestrator.on_playback_settled()
             # A camera commit can arrive after response.done while its audio
             # is still playing. In that case the final ACK, not another model
             # terminal event, releases the next observation.
@@ -1631,6 +1688,8 @@ class DuplexSessionRunner:
         # A clear starts a new turn: drop the detector's speech (and semantic
         # pause) state too, or a later stop would commit the cleared turn.
         self.control.reset_vad()
+        if self.turn_orchestrator is not None:
+            self.turn_orchestrator.reset_turn_detection()
         projector = self.out.projector
         if projector is not None:
             clear_input_buffer(projector)
@@ -1698,6 +1757,8 @@ class DuplexSessionRunner:
             self._input_clock.refuse_input(ack, code)
             if reset_detector:
                 self.control.reset_vad()
+                if self.turn_orchestrator is not None:
+                    self.turn_orchestrator.reset_turn_detection()
 
     def _require_projector(self) -> RealtimeProjectionState:
         return self.out.require_projector()
@@ -1918,6 +1979,182 @@ class DuplexSessionRunner:
     def _post_memory_event(self, kind: str, payload: dict[str, object]) -> None:
         self._mailbox.put_nowait(_Internal(kind, payload))
 
+    def _on_assistant_audio(self, pcm_f32: object, sample_rate_hz: int) -> None:
+        if self.turn_orchestrator is None:
+            return
+        import numpy as np
+
+        if isinstance(pcm_f32, np.ndarray) and pcm_f32.dtype == np.float32 and pcm_f32.ndim == 1:
+            arr = pcm_f32
+        elif isinstance(pcm_f32, bytes):
+            arr = np.frombuffer(pcm_f32, dtype="<f4")
+        else:
+            arr = np.asarray(pcm_f32, dtype=np.float32).reshape(-1)
+        if arr.size:
+            self.turn_orchestrator.on_assistant_audio(arr, sample_rate_hz)
+
+    def _on_response_ended(self) -> None:
+        playback_active = helpers.assistant_playback_active(self.session)
+        if not playback_active:
+            self._last_committed_user_turn = (None, None, None)
+        if self.turn_orchestrator is not None:
+            self.turn_orchestrator.on_response_ended(playback_active=playback_active)
+
+    def _forward_playback_ack_to_orchestrator(self, ack_payload: Mapping[str, object]) -> None:
+        if self.turn_orchestrator is None:
+            return
+        ack_played = ack_payload.get("played_ms", ack_payload.get("audio_ms"))
+        if not isinstance(ack_played, int | float):
+            return
+        ack_resp = ack_payload.get("response_id")
+        if not isinstance(ack_resp, str) or not ack_resp:
+            item_id = ack_payload.get("item_id")
+            if isinstance(item_id, str) and item_id.startswith("item_"):
+                ack_resp = item_id.removeprefix("item_")
+            else:
+                ack_resp = None
+        live_targets = {r for r in (self.session.active_response_id, self.session.last_response_id) if r}
+        if ack_resp is not None and live_targets and ack_resp not in live_targets:
+            return
+        self.turn_orchestrator.on_playback_ack(played_ms=int(ack_played), response_id=ack_resp)
+
+    def _open_active_response_for_orchestrator(self, request_id: str) -> str:
+        session = self.session
+        response_id = session.begin_response(turn_id=session.turn_id)
+        session.bind_request(request_id)
+        self.run.stream_request_id = request_id
+        self.emit(self.model.response_created_payload(response_id, epoch=session.epoch, request_id=request_id))
+        if self.turn_orchestrator is not None:
+            self.turn_orchestrator.on_response_started(response_id)
+        return response_id
+
+    def _commit_released_speculative_snapshot(
+        self,
+        snapshot_payload: dict[str, object],
+        request_id: str,
+    ) -> tuple[str, object | None]:
+        session = self.session
+        model_state = self.model_state
+        # Discard both the snapshot prefix and any trailing silence buffered while held
+        # (a voiced continuation withdraws the hold instead of releasing), matching upstream.
+        model_state.audio_buffer.clear()
+        session.release_buffered_input_bytes()
+        model_state.input_since_commit = False
+        model_state.speech_since_commit = False
+        realtime_item_id = f"item_{uuid.uuid4().hex}"
+        stamped_payload = {**snapshot_payload, "realtime_item_id": realtime_item_id}
+        committed = helpers.commit_audio_input(session, realtime_item_id=realtime_item_id, transcript=None)
+        self.emit(
+            helpers.audio_committed_payload(
+                session, committed=committed, realtime_item_id=realtime_item_id, transcript=None
+            )
+        )
+        response_id = self._open_active_response_for_orchestrator(request_id)
+        self._last_committed_user_turn = (response_id, realtime_item_id, stamped_payload)
+        user_content = committed.message.get("content") if isinstance(committed.message, Mapping) else None
+        return response_id, user_content
+
+    def _fail_active_response_from_orchestrator(self, code: str, message: str) -> None:
+        session = self.session
+        self._last_committed_user_turn = (None, None, None)
+        if session.state == DuplexSessionState.CLOSED:
+            return
+        self._emit_error(code, message)
+        response_id = session.active_response_id
+        if response_id is None:
+            return
+        stale_request_id = self.run.stream_request_id or session.active_request_id
+        if stale_request_id is not None:
+            self.plugin.data_plane.close_stream(stale_request_id)
+            session.clear_request(stale_request_id)
+        else:
+            session.clear_request()
+        self.run.stream_request_id = None
+        playback = session.playback_for_response(response_id).as_dict()
+        session.end_response(commit_text=False)
+        session.release_zero_audio_response(response_id)
+        settle_response_runtime(self.plugin, session, committed=False, response_id=response_id, release_owner=True)
+        self.emit(
+            {
+                "type": "response.done",
+                "session_id": session.session_id,
+                "response_id": response_id,
+                "epoch": session.epoch,
+                "status": "failed",
+                "reason": code,
+                "playback": playback,
+            }
+        )
+        if self.turn_orchestrator is not None:
+            self.turn_orchestrator.on_reply_cleared()
+
+    def _rollback_user_turn_for_response(self, response_id: str | None) -> bytes:
+        recorded_resp, last_item_id, last_payload = self._last_committed_user_turn
+        if not isinstance(response_id, str) or not response_id or recorded_resp != response_id:
+            return b""
+        self._last_committed_user_turn = (None, None, None)
+        if isinstance(last_item_id, str) and last_item_id:
+            self.session.delete_history_item(last_item_id)
+        audio = last_payload.get("audio") if isinstance(last_payload, Mapping) else None
+        if not isinstance(audio, str) or not audio:
+            return b""
+        try:
+            return base64.b64decode(audio, validate=True)
+        except ValueError:  # binascii.Error: the stored turn audio is not base64
+            return b""
+
+    def _restore_audio_bytes_to_buffer(self, raw_pcm: bytes) -> bool:
+        if not raw_pcm:
+            return False
+        limit = int(self.manager.runtime_config.max_pending_input_bytes_per_session)
+        headroom = max(0, limit - self.session.pending_input_bytes)
+        usable_len = (min(len(raw_pcm), headroom) // 4) * 4
+        if usable_len <= 0 or not self.session.reserve_input_bytes(usable_len, limit=limit):
+            self._emit_error("input_backpressure", "Duplex session pending input exceeds server limit")
+            return False
+        trimmed = raw_pcm[-usable_len:]
+        delta = self.model_state.audio_buffer.prepend(trimmed)
+        if delta < usable_len:
+            self.session.release_input_bytes(usable_len - delta)
+        if delta > 0:
+            self.model_state.input_since_commit = True
+            self.model_state.speech_since_commit = True
+        return True
+
+    async def _run_turn_detection(
+        self, event: dict[str, object]
+    ) -> list[tuple[dict[str, object], TurnDetectionResult | None]]:
+        if self.turn_orchestrator is not None:
+            audio = event.get("audio")
+            if isinstance(audio, str | bytes) and audio:
+                fmt_raw = event.get("format")
+                fmt = fmt_raw if isinstance(fmt_raw, str) else "pcm_f32le"
+                sample_rate_hz = event.get("sample_rate_hz")
+                try:
+                    rate_int = (
+                        int(sample_rate_hz)
+                        if isinstance(sample_rate_hz, int | float) and not isinstance(sample_rate_hz, bool)
+                        else None
+                    )
+                    segments = await self.turn_orchestrator.detect_input_audio(
+                        audio,
+                        fmt=fmt,
+                        sample_rate_hz=rate_int,
+                    )
+                except ValueError as exc:
+                    raise TurnDetectionAudioError(str(exc)) from exc
+                if segments is not None:
+                    detected: list[tuple[dict[str, object], TurnDetectionResult | None]] = []
+                    for index, segment in enumerate(segments):
+                        payload = dict(event, audio=segment.audio, format="pcm_f32le", sample_rate_hz=16000)
+                        if index:
+                            payload.pop("video_frames", None)
+                            payload.pop("transcript", None)
+                        apply_turn_detection_result(payload, segment.result)
+                        detected.append((payload, segment.result))
+                    return detected
+        return await self.control.run_turn_detection(event)
+
     def _wake_memory(self, _completed: object = None) -> None:
         """Wake memory policy on the mailbox after accepted input or owned work finishes."""
         if self.plugin.supports_auxiliary_requests and not self.closing and not self._worker_stopped:
@@ -1957,9 +2194,26 @@ class DuplexSessionRunner:
         model_state.speech_since_commit = False
         had_append = await self.tasks.cancel_append_tasks()
         had_stream = self.run.stream_request_id is not None
+        interrupted_response_id = session.active_response_id or (
+            session.last_response_id if playback_was_active else None
+        )
+        suppress_commit = False
+        if self.turn_orchestrator is not None:
+            suppress_commit, ack_played_ms = await self.turn_orchestrator.before_barge_in(
+                response_id=interrupted_response_id,
+                reason=cancel_reason,
+            )
+            if (
+                ack_played_ms is not None
+                and interrupted_response_id is not None
+                and ack_played_ms > session.playback_for_response(interrupted_response_id).committed_ms
+            ):
+                session.acknowledge_playback(ack_played_ms, ack_played_ms, response_id=interrupted_response_id)
+            self.turn_orchestrator.on_reply_cleared()
         cancelled = await self._cancel_active_response(
             self.tasks.active_response_task,
             reason=cancel_reason,
+            suppress_history_commit=suppress_commit,
         )
         if self.run.closing:
             return False
@@ -1972,7 +2226,8 @@ class DuplexSessionRunner:
             old_epoch = session.epoch
             old_response_id = session.active_response_id
             committed_ms = session.playback.committed_ms
-            helpers.commit_played_response_history(session, old_response_id, committed_ms)
+            if not suppress_commit:
+                helpers.commit_played_response_history(session, old_response_id, committed_ms)
             new_epoch, old_playback, retired = self._advance_epoch()
             if not retired:
                 return False
@@ -1993,7 +2248,8 @@ class DuplexSessionRunner:
             old_epoch = session.epoch
             playback_response_id = session.last_response_id
             committed_ms = session.playback.committed_ms
-            helpers.commit_played_response_history(session, playback_response_id, committed_ms)
+            if not suppress_commit:
+                helpers.commit_played_response_history(session, playback_response_id, committed_ms)
             if committed_ms <= 0 and isinstance(playback_response_id, str):
                 settle_response_runtime(self.plugin, session, committed=False, response_id=playback_response_id)
             new_epoch, old_playback, retired = self._advance_epoch()
@@ -2012,6 +2268,12 @@ class DuplexSessionRunner:
                 }
             )
             cancelled = True
+        if self.turn_orchestrator is not None:
+            self.turn_orchestrator.after_barge_in(
+                response_id=interrupted_response_id,
+                reason=cancel_reason,
+                prepend_barge_audio=event.get("prepend_barge_audio"),
+            )
         self._settle_cancelled_units(cancel_reason)
         if session.epoch > cancelled_fence.epoch:
             if not await self.model.signal_cancel_fence(cancelled_fence):
@@ -2134,7 +2396,7 @@ class DuplexSessionRunner:
                     sample_rate_hz=int(sample_rate_hz) * self.plugin.input_audio_channels,
                 )
             try:
-                detected = await self.control.run_turn_detection(event)
+                detected = await self._run_turn_detection(event)
             except TurnDetectionAudioError as exc:
                 # Nothing of the append was buffered: refused like audio that
                 # failed to decode (its acknowledgement is ``rejected``).
@@ -2281,6 +2543,17 @@ class DuplexSessionRunner:
         defer_append = False
         buffer_overlap_audio = True
         self._mark_pending_silence_superseded()
+        if self.turn_orchestrator is not None:
+            had_held_reply = self.turn_orchestrator.is_held
+            await self.turn_orchestrator.on_detection_step(vad_result)
+            if vad_result is not None and vad_result.speculative_action == "release":
+                if had_held_reply:
+                    # The held reply now plays; this segment is the pause it was held over.
+                    if release_queued_input is not None:
+                        release_queued_input()
+                    return
+                # No held reply took (its start failed), so the pause ends the turn.
+                vad_result = replace(vad_result, speculative_action=None, should_commit=True)
         overlap_active = helpers.response_in_progress(self.session, self.tasks) and (
             not auto_responds
             or (
@@ -2331,14 +2604,17 @@ class DuplexSessionRunner:
             frames = payload.get("video_frames")
             has_vision = isinstance(frames, list) and any(isinstance(frame, str) and frame for frame in frames)
             if not (has_vision and session.capabilities.allows_video_without_audio()):
-                self.emit(
-                    {
-                        "type": "response.listen",
-                        "session_id": session.session_id,
-                        "epoch": session.epoch,
-                        "reason": "silence_or_noise",
-                    }
-                )
+                if self.turn_orchestrator is None or not self.turn_orchestrator.is_held:
+                    self.emit(
+                        {
+                            "type": "response.listen",
+                            "session_id": session.session_id,
+                            "epoch": session.epoch,
+                            "reason": "silence_or_noise",
+                        }
+                    )
+                if self.turn_orchestrator is not None:
+                    await self.turn_orchestrator.on_detection_idle(vad_result)
                 await self._maybe_commit_vad_turn(vad_result)
                 return
         if overlap_policy.should_force_listen_for_auto_response_overlap(event, payload, auto_responds=auto_responds):
@@ -2409,6 +2685,8 @@ class DuplexSessionRunner:
             # when the buffer waits until commit to start the append.
             if not session.capabilities.supports_core_resumable_request:
                 self._reset_failed_append_tail()
+            if self.turn_orchestrator is not None:
+                await self.turn_orchestrator.on_detection_idle(vad_result)
             await self._maybe_commit_vad_turn(vad_result)
             return
         if pcm_reservation.byte_count == 0:
@@ -3154,6 +3432,8 @@ class DuplexSessionRunner:
             model_state.speech_since_commit = False
             model_state.clear_committed_audio()
             self.control.reset_vad()
+            if self.turn_orchestrator is not None:
+                self.turn_orchestrator.reset_turn_detection()
             if self.out.projector is not None:
                 clear_input_buffer(self.out.projector)
         had_append = await self.tasks.cancel_append_tasks(
@@ -3161,6 +3441,10 @@ class DuplexSessionRunner:
         )
         if event_type == "response.cancel" and not self._retained_turn_awaits_its_own_response():
             session.release_input_bytes(model_state.clear_committed_audio())
+        self._last_committed_user_turn = (None, None, None)
+        if self.turn_orchestrator is not None:
+            await self.turn_orchestrator.cancel_all(abort=True)
+            self.turn_orchestrator.on_reply_cleared()
         had_stream = self.run.stream_request_id is not None
         cancelled = await self._cancel_active_response(self.tasks.active_response_task, reason=cancel_reason)
         if self.run.closing:
@@ -3394,6 +3678,7 @@ class DuplexSessionRunner:
         reason: str,
         notify: bool = True,
         preserve_request: bool = False,
+        suppress_history_commit: bool = False,
     ) -> bool:
         session = self.session
         if self._deferred_silence is not None and self._deferred_silence.playback_backpressured:
@@ -3419,7 +3704,9 @@ class DuplexSessionRunner:
         # client frames are appended again instead of dropped.
         self.run.fast_path_active = False
         self.run.fast_path_dropped_frames = 0
-        should_commit = self.model.should_commit_response_to_history(session, old_response_id)
+        should_commit = not suppress_history_commit and self.model.should_commit_response_to_history(
+            session, old_response_id
+        )
         # The terminating funnel owns the scope's status; ``barge_in`` then finds
         # no open scope to seal.
         if self.run.closing:
@@ -3703,6 +3990,8 @@ class DuplexSessionRunner:
         """
         session = self.session
         model_state = self.model_state
+        if self.turn_orchestrator is not None and self.turn_orchestrator.is_held:
+            await self.turn_orchestrator.withdraw_held("client_commit")
         is_commit = event_type in {"input.commit", "input_audio_buffer.commit"}
         prefix_reservations = self._reserve_commit_prefixes() if is_commit else []
         commit_reservation = (
@@ -3779,13 +4068,38 @@ class DuplexSessionRunner:
             self._input_clock.rekey_placeholder(model_state.committed_audio_operation_id, operation_id)
         model_state.retain_committed_audio(flushed, operation_id=operation_id, reserved_bytes=reserved_bytes)
         if should_create_response:
-            await self._start_append(
-                flushed,
-                final=True,
-                precreate_response=True,
-                operation_id=model_state.committed_audio_operation_id,
-                retained_committed_payload=flushed,
-            )
+            handled = False
+            orch_response_id: str | None = None
+            if self.turn_orchestrator is not None:
+                handled, orch_response_id = await self.turn_orchestrator.maybe_start_committed_turn(
+                    flushed,
+                    fence=session.fence,
+                )
+            if handled:
+                if orch_response_id is not None:
+                    self._last_committed_user_turn = (
+                        orch_response_id,
+                        realtime_item_id if isinstance(realtime_item_id, str) else None,
+                        dict(flushed),
+                    )
+                session.release_input_bytes(model_state.clear_committed_audio())
+            else:
+                await self._start_append(
+                    flushed,
+                    final=True,
+                    precreate_response=True,
+                    operation_id=model_state.committed_audio_operation_id,
+                    retained_committed_payload=flushed,
+                )
+                active_resp_id = session.active_response_id
+                if isinstance(active_resp_id, str) and active_resp_id:
+                    self._last_committed_user_turn = (
+                        active_resp_id,
+                        realtime_item_id if isinstance(realtime_item_id, str) else None,
+                        dict(flushed),
+                    )
+                    if self.turn_orchestrator is not None:
+                        self.turn_orchestrator.on_response_started(active_resp_id)
         else:
             model_state.deferred_response_create = False
         return True
@@ -3844,6 +4158,21 @@ class DuplexSessionRunner:
                 model_state.committed_audio_operation_id = operation_id
             unanswered_source_ids = session.pending_user_source_ids()
             session.reset_unanswered_user_items()
+            if self.turn_orchestrator is not None:
+                handled, orch_response_id = await self.turn_orchestrator.maybe_start_committed_turn(
+                    committed_payload,
+                    fence=session.fence,
+                )
+                if handled:
+                    if orch_response_id is not None:
+                        item_id = committed_payload.get("realtime_item_id")
+                        self._last_committed_user_turn = (
+                            orch_response_id,
+                            item_id if isinstance(item_id, str) else None,
+                            dict(committed_payload),
+                        )
+                    session.release_input_bytes(model_state.clear_committed_audio())
+                    return
             await self._start_append(
                 committed_payload,
                 final=True,
@@ -3852,10 +4181,26 @@ class DuplexSessionRunner:
                 retained_committed_payload=committed_payload,
                 unanswered_source_ids=unanswered_source_ids,
             )
+            active_resp_id = session.active_response_id
+            if self.turn_orchestrator is not None and isinstance(active_resp_id, str) and active_resp_id:
+                item_id = committed_payload.get("realtime_item_id")
+                self._last_committed_user_turn = (
+                    active_resp_id,
+                    item_id if isinstance(item_id, str) else None,
+                    dict(committed_payload),
+                )
+                self.turn_orchestrator.on_response_started(active_resp_id)
             return
         if session.unanswered_user_items() and session.capabilities.supports_text_only_turn:
             unanswered_source_ids = session.pending_user_source_ids()
             session.reset_unanswered_user_items()
+            if self.turn_orchestrator is not None:
+                handled, _ = await self.turn_orchestrator.maybe_start_committed_turn(
+                    {"type": "conversation"},
+                    fence=session.fence,
+                )
+                if handled:
+                    return
             await self._start_append(
                 {"type": "conversation"},
                 final=True,
@@ -4290,6 +4635,159 @@ class DuplexSessionRunner:
     # ------------------------------------------------------------------ #
     # playback.ack (moved from OmniDuplexSessionHandler)                 #
     # ------------------------------------------------------------------ #
+
+
+class _RunnerOrchestrationHost(DuplexTurnOrchestrationHost):
+    """Narrow concrete ``DuplexTurnOrchestrationHost`` backed by ``DuplexSessionRunner``."""
+
+    def __init__(self, runner: DuplexSessionRunner) -> None:
+        self._runner = runner
+
+    @property
+    def session_id(self) -> str:
+        return self._runner.session.session_id
+
+    @property
+    def is_open(self) -> bool:
+        return not self._runner.run.closing and self._runner.session.state == DuplexSessionState.OPEN
+
+    @property
+    def epoch(self) -> int:
+        return self._runner.session.epoch
+
+    @property
+    def turn_id(self) -> int:
+        return self._runner.session.turn_id
+
+    @property
+    def input_seq(self) -> int:
+        return self._runner.session.input_seq
+
+    @property
+    def config_generation(self) -> int:
+        return self._runner.session.config_generation
+
+    @property
+    def stage_count(self) -> int:
+        return int(self._runner.stage_port.stage_count)
+
+    @property
+    def response_in_progress(self) -> bool:
+        return helpers.response_in_progress(self._runner.session, self._runner.tasks)
+
+    def runtime_config(self) -> dict[str, object]:
+        return dict(self._runner.session.runtime_config)
+
+    def default_sampling_params(self) -> tuple[object, ...]:
+        return tuple(self._runner.manager.sampling_params_for(self._runner.session))
+
+    def build_prompt_session(self) -> dict[str, object]:
+        session = self._runner.session
+        history, item_ids = session.history_for_prompt()
+        prompt_session: dict[str, object] = {
+            **session.as_public_dict(),
+            "conversation": list(history),
+            "conversation_item_ids": item_ids,
+            "modalities": list(session.response_config.resolved_modalities),
+        }
+        prompt_session.update(self._runner.plugin.extra_prompt_config(session.runtime_config))
+        prompt_session["stage_sampling_params"] = self.default_sampling_params()
+        return prompt_session
+
+    def playback_stats(self, response_id: str | None) -> tuple[int, int]:
+        session = self._runner.session
+        playback = session.playback_for_response(response_id) if response_id else session.playback
+        return playback.committed_ms, max(playback.generated_ms, playback.sent_ms)
+
+    def snapshot_audio(self) -> tuple[dict[str, object] | None, int]:
+        return self._runner.model_state.audio_buffer.snapshot()
+
+    def post_internal(self, kind: str, payload: dict[str, object]) -> None:
+        self._runner._post_memory_event(kind, payload)
+
+    async def submit_owned_request(
+        self,
+        context: DuplexStageRequestContext,
+        prompt: dict[str, object],
+        *,
+        timeout_s: float | None = None,
+        bind_active_response: bool = False,
+    ) -> None:
+        if not bind_active_response:
+            await submit_owned_request(self._runner.ctx, context, prompt, timeout_s=timeout_s)
+            return
+        # Bind before submitting: the mailbox can deliver the first output while
+        # submit() is still awaited, and it must match the active request.
+        session, run = self._runner.session, self._runner.run
+        previous = (session.active_request_id, run.stream_request_id)
+        session.bind_request(context.request_id)
+        run.stream_request_id = context.request_id
+        try:
+            await submit_owned_request(self._runner.ctx, context, prompt, timeout_s=timeout_s)
+        except BaseException:
+            if session.active_request_id == context.request_id:
+                session.bind_request(previous[0])
+            if run.stream_request_id == context.request_id:
+                run.stream_request_id = previous[1]
+            raise
+
+    async def release_owned_request(
+        self,
+        *,
+        stage_id: int,
+        request_id: str,
+        abort: bool = True,
+        timeout_s: float = 2.0,
+    ) -> bool:
+        return await release_owned_request(
+            self._runner.ctx,
+            stage_id=stage_id,
+            request_id=request_id,
+            abort=abort,
+            timeout_s=timeout_s,
+        )
+
+    def open_active_response(self, request_id: str) -> str:
+        return self._runner._open_active_response_for_orchestrator(request_id)
+
+    def commit_released_snapshot(
+        self,
+        snapshot_payload: dict[str, object],
+        request_id: str,
+    ) -> tuple[str, object | None]:
+        return self._runner._commit_released_speculative_snapshot(snapshot_payload, request_id)
+
+    async def emit_subrequest_output(self, item: StageOutput, *, suppress_end_of_turn: bool = False) -> None:
+        if suppress_end_of_turn:
+            await self._runner.model.emit_subrequest_output(item, suppress_end_of_turn=True)
+            return
+        remaining_input = await self._runner.model.on_stage_output_item(item)
+        if remaining_input is not None:
+            await self._runner._start_append(
+                remaining_input.payload,
+                final=True,
+                precreate_response=True,
+                input_audio_parts=remaining_input.audio_parts,
+            )
+
+    def ensure_assistant_text_separator(self) -> None:
+        transcript = self._runner.session.assistant_transcript()
+        if transcript and not transcript.endswith(" "):
+            self._runner.session.append_assistant_text(" ")
+
+    def fail_active_response(self, code: str, message: str) -> None:
+        self._runner._fail_active_response_from_orchestrator(code, message)
+
+    def rollback_user_turn_for_response(self, response_id: str | None) -> bytes:
+        return self._runner._rollback_user_turn_for_response(response_id)
+
+    def restore_audio_bytes(self, raw_pcm: bytes) -> bool:
+        return self._runner._restore_audio_bytes_to_buffer(raw_pcm)
+
+    def trim_interrupted_assistant_word(self, response_id: str | None) -> bool:
+        if not isinstance(response_id, str) or not response_id:
+            return False
+        return self._runner.session.trim_interrupted_assistant_item_to_word_boundary(response_id)
 
 
 __all__ = ["DuplexSessionRunner"]

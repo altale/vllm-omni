@@ -2465,6 +2465,36 @@ class DuplexEngineSession:
                     payload[key] = value
         return payload
 
+    def trim_interrupted_assistant_item_to_word_boundary(self, response_id: str) -> bool:
+        """Snap a mid-word truncated assistant item back to the last complete word.
+
+        When the full-text snapshot is unavailable, falls back to unconditional
+        ``rsplit(" ", 1)[0]`` for parity with upstream ``serving/server.py:end_reply``.
+        """
+        item_id = f"item_{response_id}"
+        stored = self._conversation.item_ids.get(item_id)
+        if not isinstance(stored, dict):
+            return False
+        kept = stored.get("content")
+        if not isinstance(kept, str) or not kept or " " not in kept:
+            return False
+        snapshot = self._conversation.assistant_response_snapshots.get(response_id)
+        full_text = snapshot[0].get("content") if snapshot is not None and isinstance(snapshot[0], dict) else None
+        if isinstance(full_text, str) and full_text.startswith(kept):
+            if len(kept) >= len(full_text):
+                return False
+            next_ch = full_text[len(kept)]
+            # Apostrophes and hyphens stay inside words (e.g. "don't", "well-known").
+            if next_ch.isspace() or (not next_ch.isalnum() and next_ch not in {"'", "-", "\u2019"}):
+                return False
+        trimmed = kept.rsplit(" ", 1)[0].strip()
+        if not trimmed or trimmed == kept:
+            return False
+        updated = copy_history_message(stored)
+        updated["content"] = trimmed
+        self._store_history_item_message(item_id, updated)
+        return True
+
 
 __all__ = [
     "ConversationHistory",

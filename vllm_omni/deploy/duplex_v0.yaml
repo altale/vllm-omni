@@ -1,0 +1,45 @@
+# RightNowAI/duplex-v0 full-duplex deploy profile (base model: Step-Audio R1.1).
+#
+# Inherits the single-turn R1.1 streaming base (Thinker + pinned Step-Audio-2-mini
+# Token2Wav). The options follow the configuration upstream released and measured
+# (RightNowAI/duplex-v0 config.json and RESULTS.md):
+# - Stage-0 audio endpoint judge (prompt v1) with held speculative replies
+# - Think-First reasoning, then a lead-in played after 1.2 s of quiet, ahead of the answer
+# - False start (< 2000 ms played): the caller's earlier words are kept for the next turn
+# - keep_interrupted off, as upstream: an interrupted turn leaves the history
+# The optional trained controller (STOP vs BACKCHANNEL) loads when its paths are set.
+base_config: step_audio_r11.yaml
+pipeline: duplex_v0
+session_mode: duplex
+async_chunk: true
+
+duplex_session:
+  max_sessions: 1
+  model_custom_options:
+    endpointing: judge
+    controller_device: cpu
+    reply_prefix: "<tts_start>"
+    think_first: true
+    think_max_tokens: 2048
+    lead_in: true
+    lead_in_after_ms: 1200
+    lead_in_max_tokens: 300
+    judge_prompt: v1
+    judge_timeout_ms: 1600
+    judge_request_timeout_s: 2.0
+    false_start_ms: 2000
+    keep_interrupted: false
+    max_history_turns: 4
+    vad_db: -45.0
+
+stages:
+  - stage_id: 0
+    # Continuous batching for concurrent Main + Judge + Lead-in on Stage 0.
+    max_num_seqs: 4
+    enable_prefix_caching: true
+    limit_mm_per_prompt:
+      audio: 5
+
+  - stage_id: 1
+    # Token2Wav async_chunk maintains one active stream state per replica.
+    max_num_seqs: 1
