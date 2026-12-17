@@ -110,7 +110,6 @@ class _Reply:
     lead_in_finished: bool = False
     lead_in_outputs: list[StageOutput] = field(default_factory=list)
     lead_in_timer: asyncio.TimerHandle | None = None
-    phase2_started: bool = False
 
 
 class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
@@ -685,9 +684,9 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
         Phase 1 finished, the lead-in released or finished. Follows upstream
         ``generate``: reason first, let the lead-in finish (Token2Wav stays at
         batch 1, and the answer plays behind the lead-in), then speak. Phase 2
-        starts once; after that the answer is the session's active response.
+        starts once: it drops the reply, so later events no longer reach here.
         """
-        if self._reply is not reply or reply.held or reply.phase2_started:
+        if self._reply is not reply or reply.held:
             return
         if not self._is_live_reply(reply):
             await self._teardown_reply(reply, abort=True)
@@ -708,10 +707,9 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
                 await self._close_finished_lead_in(reply)
             if not self._is_live_reply(reply):
                 return
-        reply.phase2_started = True
+        # Phase 2 is the session's active response: the orchestrator lets the reply go.
         self._cancel_timers(reply)
-        if self._reply is reply:
-            self._reply = None
+        self._reply = None
         await self._submit_phase2(reply, reply.phase1_output)
 
     def _arm_lead_in_timer(self, reply: _Reply) -> None:
