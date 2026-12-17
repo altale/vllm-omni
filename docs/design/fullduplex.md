@@ -2082,6 +2082,88 @@ newer turn.
 See [supported models and deployments](../serving/full_duplex_api.md#enable-full-duplex)
 for the current plugin integrations and deployment configurations.
 
+## Model-owned turn orchestration
+
+Most plugins answer a turn with one Stage 0 request that the runner plans,
+submits and projects. Some models need several requests per turn and decide
+the turn end themselves. duplex-v0, for example, holds a speculative reply
+behind an endpoint judge, reasons before it speaks and plays a lead-in. A
+plugin opts in with `DuplexModelPlugin.create_turn_orchestrator`, which
+returns a `DuplexTurnOrchestrator` for one session. The default returns
+`None`. Every runner call into the orchestrator is guarded by that value, so
+plugins that do not opt in keep the standard single-request lifecycle and the
+framework VAD detectors unchanged.
+
+### Boundary
+
+The runner stays the owner of session state. It owns history, the input
+buffer and committed audio, response lifecycle, playback accounting, stage
+request resources and client events. The orchestrator owns turn policy: when
+a turn ends, which requests answer it and in what order, and what a barge-in
+does to the turn. It sees the session only through
+`DuplexTurnOrchestrationHost`, which the runner implements. The host
+exposes the session fence, prompt context, audio snapshots, sampling defaults
+and playback statistics, and a fixed set of mutations:
+
+| Host operation | Effect |
+| --- | --- |
+| `submit_owned_request` / `release_owned_request` | Reserve, submit and release a session-owned stage request (judge, think phase, lead-in, answer) |
+| `open_active_response` | Make a request the session's active response |
+| `commit_released_snapshot` | Commit the held input as a user item through `resolve_commit`, so a released reply carries the same item IDs and events as a client commit |
+| `emit_subrequest_output` | Project a sub-request's output (a lead-in) under the active response |
+| `fail_active_response` | Report an error and end the active response. With `request_id` it does nothing unless that request still serves the session |
+| `rollback_user_turn_for_response` / `restore_audio_bytes` | Forget the answered turn and return its PCM to the input buffer (a false start) |
+| `trim_interrupted_assistant_word` | Cut an interrupted reply back to its last whole word |
+| `post_internal` | Queue an event on the session mailbox |
+
+The orchestrator never touches the session or stage port directly.
+
+### Ordering
+
+All orchestrator code runs on the runner mailbox. Stage outputs and failures
+arrive through `on_stage_output_orchestrator` and
+`on_stage_failure_orchestrator`, which only classify the item and post it.
+The decision runs later in `handle_stage_output` or `handle_internal`. Timers
+and decisions that do not come from an input frame, such as a judge verdict,
+a judge timeout or a judge that could not be submitted, also go through
+`post_internal`. They therefore run after the append that is being processed
+and see the state that append left.
+
+### Turn detection
+
+`detect_input_audio` replaces the framework detector for the session. It
+returns `TurnDetectionSegment`s, each a run of frames with one detection
+result, and the runner applies them in order. A segment ends at every frame
+that changes turn state (a commit, a speculative start, release or withdrawal,
+a barge-in) and wherever the frame's speech flag changes. The same PCM
+therefore produces the same turns however the client splits it into appends.
+Audio shorter than a frame stays with the detector. On a client commit, the
+runner first appends that tail through `take_input_tail`, so the committed
+item contains every byte the client sent.
+
+### Committed turns
+
+When the client commits audio or sends `response.create`, the runner offers
+the turn to `maybe_start_committed_turn` before its own append path. The
+result is a `CommittedTurnStart`. `NOT_HANDLED` leaves the turn to the runner.
+`STARTED` means the orchestrator submitted the turn and the runner consumes
+the committed input. `FAILED` means the orchestrator took the turn but could
+not submit it. The runner then keeps the committed input and the user items
+retryable and discards the reserved response options.
+
+### Request ownership
+
+Every request an orchestrator submits is reserved in the session's
+`request_resources` before the submit RPC yields, and is released only after
+its cleanup RPC succeeds (`engine/duplex/session/owned_requests.py`). A
+cancelled or failed submit releases its reservation. A failed cleanup keeps
+it for the manager's teardown retry. Session close, expiry and shutdown call
+`cancel_all`, which cancels the orchestrator's timers and releases every
+request it still owns.
+
+See the [duplex-v0 design](fullduplex-duplex-v0.md) for the one current
+implementation.
+
 ## Heard-text history calibration
 
 With `ack_only`, the client reports how much output audio it played. Some
@@ -2213,6 +2295,7 @@ cancels its tasks and releases its recordings.
   `tests/entrypoints/duplex/test_startup_warmup.py`,
   `tests/clients/**`, `tests/engine/test_duplex_import_boundary.py`,
   `tests/model_executor/models/minicpmo_4_5/duplex/**`,
+  `tests/model_executor/models/duplex_v0/**` (model-owned turn orchestration),
   `tests/worker/test_native_duplex_hooks.py`.
 - Calibration CPU suites: `tests/engine/duplex/test_history_calibration.py`
   covers cache eviction, live-suffix rejection and deferred retirement.
