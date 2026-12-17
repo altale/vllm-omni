@@ -1,0 +1,261 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Frame-level turn taking for RightNowAI/duplex-v0 on the engine ``TurnController`` interface.
+
+Upstream ``serving/server.py`` scores the caller in 80 ms frames: an RMS voice
+gate, plus the trained controller fed the caller frame and the assistant's own
+audio for the same 80 ms. ``DuplexV0TurnTaking`` keeps that per-frame state and
+reports one ``TurnControllerOutput`` per frame:
+
+- ``TURN_END``: the caller finished a turn (controller START, or the judge-mode
+  silence fallback). While a speculative reply is held it releases the reply
+  (``judge_timeout_ms`` of quiet).
+- ``EAGER_END``: judge mode, 240 ms quiet after at least 240 ms of speech:
+  start a held speculative reply and ask the judge.
+- ``RESUMED``: the caller spoke again (160 ms, or a controller STOP) while the
+  reply is held: withdraw it.
+- ``TAKEN``: a controller STOP while the reply plays (a barge-in).
+  ``metadata["onset"]`` holds the caller's frames before this one.
+- ``BACKCHANNEL``: any other frame while the reply plays.
+- ``SPEAK`` / ``SILENT``: idle frames.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+from collections import deque
+from dataclasses import dataclass
+from typing import Literal
+
+import numpy as np
+
+from vllm_omni.engine.duplex.turn_controller import TurnController, TurnControllerEvent, TurnControllerOutput
+from vllm_omni.model_executor.models.duplex_v0.runtime import DuplexV0ControllerBackend
+from vllm_omni.model_executor.models.duplex_v0.streaming import FRAME_MS, FRAME_SAMPLES, SAMPLE_RATE_HZ, TurnAction
+from vllm_omni.utils.audio_resample import StreamingAudioResampler
+
+EndpointingMode = Literal["controller", "judge", "vad", "manual"]
+E = TurnControllerEvent
+
+
+def frame_is_voiced(frame: np.ndarray, vad_db: float) -> bool:
+    """Upstream ``Session.voiced``: RMS level of one 80 ms caller frame against ``vad_db``."""
+    rms = float(np.sqrt(np.mean(np.square(frame, dtype=np.float32))))
+    return bool(20.0 * math.log10(rms + 1e-9) > vad_db)
+
+
+class To16kResampler:
+    """Resamples one continuous mono stream to 16 kHz, independent of chunk boundaries."""
+
+    def __init__(self) -> None:
+        self._resampler: StreamingAudioResampler | None = None
+
+    def __call__(self, samples: np.ndarray, sample_rate_hz: int) -> np.ndarray:
+        if sample_rate_hz == SAMPLE_RATE_HZ:
+            return samples
+        if self._resampler is None or self._resampler.source_rate != sample_rate_hz:
+            self._resampler = StreamingAudioResampler(sample_rate_hz, SAMPLE_RATE_HZ)
+        return self._resampler.process(samples)
+
+    def reset(self) -> None:
+        self._resampler = None
+
+
+class AssistantAudioAligner:
+    """The reply's audio at 16 kHz, consumed 80 ms per caller frame as upstream counts playback."""
+
+    def __init__(self, max_buffer_s: float = 30.0) -> None:
+        self._max_samples = int(SAMPLE_RATE_HZ * max_buffer_s)
+        self._chunks: deque[np.ndarray] = deque()
+        self._resample = To16kResampler()
+        self._buffered = 0
+        self._popped_samples = 0
+
+    @property
+    def buffered_samples(self) -> int:
+        return self._buffered
+
+    @property
+    def played_ms(self) -> int:
+        return int(round(self._popped_samples * 1000.0 / SAMPLE_RATE_HZ))
+
+    def push(self, pcm_f32: np.ndarray, sample_rate_hz: int) -> None:
+        samples = np.asarray(pcm_f32, dtype=np.float32).reshape(-1)
+        if samples.size == 0:
+            return
+        samples = self._resample(samples, int(sample_rate_hz)) if int(sample_rate_hz) != SAMPLE_RATE_HZ else samples
+        if samples.size == 0:
+            return
+        self._chunks.append(samples.copy())
+        self._buffered += int(samples.size)
+        while self._buffered > self._max_samples and self._chunks:
+            excess = self._buffered - self._max_samples
+            head = self._chunks[0]
+            if head.size <= excess:
+                self._chunks.popleft()
+                self._buffered -= int(head.size)
+            else:
+                self._chunks[0] = head[excess:]
+                self._buffered -= excess
+
+    def pop_frame(self) -> np.ndarray:
+        out = np.zeros(FRAME_SAMPLES, dtype=np.float32)
+        taken = 0
+        while taken < FRAME_SAMPLES and self._chunks:
+            head = self._chunks[0]
+            need = FRAME_SAMPLES - taken
+            if head.size <= need:
+                out[taken : taken + head.size] = head
+                taken += int(head.size)
+                self._chunks.popleft()
+            else:
+                out[taken:] = head[:need]
+                self._chunks[0] = head[need:]
+                taken += need
+        self._buffered -= taken
+        self._popped_samples += taken
+        return out
+
+    def start_reply(self) -> None:
+        """Count playback afresh for a new reply; the earlier reply's audio is gone."""
+        self.clear()
+
+    def clear(self) -> None:
+        self._chunks.clear()
+        self._resample.reset()
+        self._buffered = 0
+        self._popped_samples = 0
+
+
+@dataclass(frozen=True, slots=True)
+class TurnTakingConfig:
+    mode: EndpointingMode = "judge"
+    vad_db: float = -45.0
+    min_voiced_frames: int = 3  # 240 ms of speech before a turn can end
+    judge_at_frames: int = 3  # 240 ms quiet -> speculative reply + judge
+    withdraw_voiced_frames: int = 2  # 160 ms of speech withdraws a held reply
+    judge_timeout_ms: int = 1600  # quiet that releases a held reply, or commits without one
+    onset_frames: int = 5  # 400 ms of caller audio kept before a barge-in
+    onset_gap_frames: int = 5  # 400 ms of quiet starts a new onset
+
+
+class DuplexV0TurnTaking(TurnController):
+    """Per-session frame scorer. ``step`` takes 16 kHz mono float32 PCM of any length."""
+
+    def __init__(self, *, backend: DuplexV0ControllerBackend | None, config: TurnTakingConfig) -> None:
+        self.config = config
+        self.aligner = AssistantAudioAligner()
+        self._backend = backend
+        self._ctl_state = backend.new_session() if backend is not None else None
+        self._pending = np.zeros(0, dtype=np.float32)
+        self._turn_voiced = 0
+        self._silence_frames = 0
+        self._voiced_run = 0
+        self._onset: deque[np.ndarray] = deque(maxlen=max(1, config.onset_frames))
+        self.held = False
+
+    @property
+    def silence_ms(self) -> int:
+        return self._silence_frames * FRAME_MS
+
+    @property
+    def detects_turns(self) -> bool:
+        return self.config.mode in ("controller", "judge")
+
+    def release(self) -> None:
+        """A held reply starts playing. Speech the caller began meanwhile stays as barge-in onset."""
+        self.held = False
+        self._turn_voiced = 0
+        keep = min(self._voiced_run, len(self._onset))
+        onset = list(self._onset)[len(self._onset) - keep :]
+        self._onset.clear()
+        self._onset.extend(onset)
+        self.aligner.start_reply()
+
+    def withdraw(self) -> None:
+        """A held reply is withdrawn; the caller's turn goes on with the speech heard since."""
+        self.held = False
+        self._turn_voiced += sum(1 for f in self._onset if frame_is_voiced(f, self.config.vad_db))
+        self._onset.clear()
+
+    async def reset(self) -> None:
+        self._pending = np.zeros(0, dtype=np.float32)
+        self._turn_voiced = 0
+        self._silence_frames = 0
+        self._voiced_run = 0
+        self._onset.clear()
+        self.held = False
+        if self._backend is not None:
+            self._ctl_state = self._backend.new_session()
+
+    async def step(self, pcm: np.ndarray, *, assistant_playing: bool) -> list[TurnControllerOutput]:
+        samples = np.asarray(pcm, dtype=np.float32).reshape(-1)
+        combined = np.concatenate([self._pending, samples]) if self._pending.size else samples
+        frames = combined.size // FRAME_SAMPLES
+        self._pending = combined[frames * FRAME_SAMPLES :].copy()
+        outputs: list[TurnControllerOutput] = []
+        for index in range(frames):
+            frame = combined[index * FRAME_SAMPLES : (index + 1) * FRAME_SAMPLES]
+            # A decision ends the reply for the frames after it in the same step.
+            playing = assistant_playing and not any(o.event in (E.TAKEN, E.RESUMED) for o in outputs)
+            outputs.append(await self._step_frame(frame, playing=playing))
+        return outputs
+
+    async def _step_frame(self, frame: np.ndarray, *, playing: bool) -> TurnControllerOutput:
+        cfg = self.config
+        voiced = frame_is_voiced(frame, cfg.vad_db)
+        new_onset = voiced and self._silence_frames >= cfg.onset_gap_frames
+        self._silence_frames = 0 if voiced else self._silence_frames + 1
+        self._voiced_run = self._voiced_run + 1 if voiced else 0
+        active = playing or self.held
+        if not active:
+            self._turn_voiced += int(voiced)
+        else:
+            if new_onset:
+                self._onset.clear()
+            self._onset.append(frame.copy())
+
+        own = self.aligner.pop_frame() if playing and not self.held else np.zeros(FRAME_SAMPLES, np.float32)
+        action = TurnAction.WAIT
+        if self._backend is not None and self._ctl_state is not None:
+            prediction = await asyncio.to_thread(self._backend.step, self._ctl_state, frame, own)
+            action = prediction.action
+        if cfg.mode == "judge" and action == TurnAction.START:
+            action = TurnAction.WAIT  # the judge, not the controller, ends turns in judge mode
+        if not self.detects_turns:
+            return TurnControllerOutput(E.SPEAK if voiced else E.SILENT)
+
+        if self.held:
+            if self._voiced_run >= cfg.withdraw_voiced_frames or action == TurnAction.STOP:
+                self.withdraw()
+                return TurnControllerOutput(E.RESUMED)
+            if self.silence_ms >= cfg.judge_timeout_ms:
+                self.release()
+                return TurnControllerOutput(E.TURN_END, metadata={"release": "timeout"})
+            return TurnControllerOutput(E.SPEAK if voiced else E.SILENT)
+
+        if playing:
+            if self._ctl_state is None and self._voiced_run >= cfg.min_voiced_frames:
+                action = TurnAction.STOP  # judge mode without controller weights: 240 ms of speech stops
+            if action == TurnAction.STOP:
+                onset = list(self._onset)[:-1]
+                self._onset.clear()
+                self._turn_voiced = sum(1 for f in onset if frame_is_voiced(f, cfg.vad_db)) + int(voiced)
+                return TurnControllerOutput(
+                    E.TAKEN, metadata={"onset": np.concatenate(onset) if onset else np.zeros(0, np.float32)}
+                )
+            return TurnControllerOutput(E.BACKCHANNEL)
+
+        enough = self._turn_voiced >= cfg.min_voiced_frames
+        if cfg.mode == "judge" and enough and self._silence_frames == cfg.judge_at_frames:
+            # The turn's speech still counts: after a withdrawal the next pause asks the judge again.
+            self.held = True
+            self._onset.clear()
+            return TurnControllerOutput(E.EAGER_END)
+        if (cfg.mode == "judge" and enough and self.silence_ms >= cfg.judge_timeout_ms) or (
+            action == TurnAction.START and enough
+        ):
+            self._turn_voiced = 0
+            return TurnControllerOutput(E.TURN_END)
+        return TurnControllerOutput(E.SPEAK if voiced else E.SILENT)
