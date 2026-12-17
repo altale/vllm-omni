@@ -347,7 +347,8 @@ class DuplexTurnOrchestrationHost(ABC):
         """
 
     @abstractmethod
-    def rollback_user_turn_for_response(self, response_id: str | None) -> bytes: ...
+    def rollback_user_turn_for_response(self, response_id: str | None) -> bytes:
+        """Forget the turn ``response_id`` answered (question and answer); return its user PCM."""
 
     @abstractmethod
     def restore_audio_bytes(self, raw_pcm: bytes) -> bool: ...

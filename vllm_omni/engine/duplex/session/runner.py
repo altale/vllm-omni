@@ -1421,12 +1421,12 @@ class DuplexSessionRunner:
         elif event_type in {"input_audio_buffer.commit", "input.commit", "response.create"}:
             await self._on_commit(payload)
         elif event_type == "playback.ack":
-            self._forward_playback_ack_to_orchestrator(payload)
             events = playback_ledger.apply_playback_ack(
                 self.session,
                 payload,
                 require_audio_complete=self.ctx.history_calibration is not None,
             )
+            self._forward_playback_ack_to_orchestrator(events)
             self._emit_events(events)
             self._settle_playback_committed_answer(events)
             self.model.prune_submitted_unit_ledger()
@@ -1559,12 +1559,12 @@ class DuplexSessionRunner:
             self._maybe_rearm_playback_deferred_silence()
         elif isinstance(command, AckPlayback):
             ack_payload = command.payload()
-            self._forward_playback_ack_to_orchestrator(ack_payload)
             events = playback_ledger.apply_playback_ack(
                 self.session,
                 ack_payload,
                 require_audio_complete=self.ctx.history_calibration is not None,
             )
+            self._forward_playback_ack_to_orchestrator(events)
             self._emit_events(events)
             if playback_signal and any(isinstance(event, PlaybackAcknowledged) for event in events):
                 self._emit_events([TurnEvent(event="playback_ack", turn_state=session.turn_state.value)])
@@ -2002,19 +2002,18 @@ class DuplexSessionRunner:
         if self.turn_orchestrator is not None:
             self.turn_orchestrator.on_response_ended(playback_active=playback_active)
 
-    def _forward_playback_ack_to_orchestrator(self, ack_payload: Mapping[str, object]) -> None:
+    def _forward_playback_ack_to_orchestrator(self, events: Sequence[object]) -> None:
+        """Pass only ledger-accepted ACKs on: a rejected one must not move the played cursor."""
         if self.turn_orchestrator is None:
             return
-        ack_played = ack_payload.get("played_ms", ack_payload.get("audio_ms"))
+        accepted = next((e.details for e in events if isinstance(e, PlaybackAcknowledged)), None)
+        if not isinstance(accepted, Mapping):
+            return
+        ack_played = accepted.get("played_ms")
         if not isinstance(ack_played, int | float):
             return
-        ack_resp = ack_payload.get("response_id")
-        if not isinstance(ack_resp, str) or not ack_resp:
-            item_id = ack_payload.get("item_id")
-            if isinstance(item_id, str) and item_id.startswith("item_"):
-                ack_resp = item_id.removeprefix("item_")
-            else:
-                ack_resp = None
+        item_id = accepted.get("item_id")
+        ack_resp = item_id.removeprefix("item_") if isinstance(item_id, str) and item_id.startswith("item_") else None
         live_targets = {r for r in (self.session.active_response_id, self.session.last_response_id) if r}
         if ack_resp is not None and live_targets and ack_resp not in live_targets:
             return
@@ -2041,6 +2040,9 @@ class DuplexSessionRunner:
         # (a voiced continuation withdraws the hold instead of releasing), matching upstream.
         model_state.audio_buffer.clear()
         session.release_buffered_input_bytes()
+        if model_state.mergeable_committed_audio() is not None:
+            # snapshot_audio merged the retained commit into this turn.
+            session.release_input_bytes(model_state.clear_committed_audio())
         model_state.input_since_commit = False
         model_state.speech_since_commit = False
         # Commit like a client or VAD commit: keep the speech_started item id and
@@ -2111,6 +2113,9 @@ class DuplexSessionRunner:
         self._last_committed_user_turn = (None, None, None)
         if isinstance(last_item_id, str) and last_item_id:
             self.session.delete_history_item(last_item_id)
+        # The whole turn goes: playback ACKs may already have stored the heard
+        # answer, and suppressing the cancel's history commit does not undo that.
+        self.session.delete_history_item(f"item_{response_id}")
         audio = last_payload.get("audio") if isinstance(last_payload, Mapping) else None
         if not isinstance(audio, str) or not audio:
             return b""
@@ -4738,7 +4743,13 @@ class _RunnerOrchestrationHost(DuplexTurnOrchestrationHost):
         return playback.committed_ms, max(playback.generated_ms, playback.sent_ms)
 
     def snapshot_audio(self) -> tuple[dict[str, object] | None, int]:
-        return self._runner.model_state.audio_buffer.snapshot()
+        model_state = self._runner.model_state
+        payload, byte_count = model_state.audio_buffer.snapshot()
+        prior = model_state.mergeable_committed_audio()
+        if payload is None or prior is None:
+            return payload, byte_count
+        # Committed but unanswered audio belongs to this turn, as on the commit path.
+        return overlap_policy.merge_audio_payloads(prior, payload), byte_count
 
     def post_internal(self, kind: str, payload: dict[str, object]) -> None:
         self._runner._post_memory_event(kind, payload)

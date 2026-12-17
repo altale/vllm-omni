@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 from tests.model_executor.models.duplex_v0.helpers import (
+    START_ACTIONS,
     drain_events,
     duplex_v0_session,
     emit_reply,
@@ -341,3 +342,91 @@ async def test_stale_main_failure_does_not_end_newer_response() -> None:
         await harness.settle()
         assert harness.runner.session.active_response_id == active
         assert "error" not in _types(drain_events(harness))
+
+
+# --------------------------------------------------------------------------- #
+# Barge-in rollback forgets the acknowledged answer too                      #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("false_start_ms", [2000, 80])  # false start, then drop
+async def test_barge_in_rollback_removes_acknowledged_answer(false_start_ms: int) -> None:
+    async with duplex_v0_session(
+        actions=[*START_ACTIONS, TurnAction.WAIT, TurnAction.STOP],
+        custom_options={
+            "endpointing": "controller",
+            "think_first": False,
+            "lead_in": False,
+            "false_start_ms": false_start_ms,
+        },
+    ) as (harness, _):
+        await send_audio(harness, turn_audio())
+        req_id = harness.port.submissions[0].context.request_id
+        # Generation ends while the 2 s answer is still playing; the ACK stores what was heard.
+        emit_reply(harness, req_id, "alpha beta gamma delta", samples=48000, amp=0.3, finished=True)
+        await harness.settle()
+        resp_id = harness.runner.session.last_response_id
+        assert resp_id is not None
+        await harness.run(AckPlayback(response_id=resp_id, played_ms=500, committed_ms=500))
+        assert any(m.get("role") == "assistant" for m in harness.runner.session.history)
+
+        await send_audio(harness, silent(1))
+        await send_audio(harness, voiced(1, 0.3))  # STOP -> barge-in
+        assert harness.runner.session.history == ()
+        assert f"item_{resp_id}" not in harness.runner.session.pending_history_item_ids
+
+
+# --------------------------------------------------------------------------- #
+# Rejected playback ACKs do not move the false-start cursor                  #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_rejected_playback_ack_does_not_turn_false_start_into_drop() -> None:
+    async with duplex_v0_session(
+        actions=[*START_ACTIONS, TurnAction.STOP],
+        custom_options={"endpointing": "controller", "think_first": False, "lead_in": False, "false_start_ms": 2000},
+    ) as (harness, _):
+        await send_audio(harness, turn_audio())
+        req_id = harness.port.submissions[0].context.request_id
+        emit_reply(harness, req_id, "one two three four", samples=3840, amp=0.2, finished=False)
+        await harness.settle()
+        resp_id = harness.runner.session.active_response_id
+        drain_events(harness)
+        await harness.run(AckPlayback(response_id=resp_id, item_id="item_other", played_ms=5000, committed_ms=5000))
+        events = drain_events(harness)
+        assert any(ev.get("type") == "error" and ev["error"]["code"] == "playback_item_mismatch" for ev in events)  # type: ignore[index]
+
+        # Still a false start: the question's audio returns with the barge-in frame.
+        await send_audio(harness, voiced(1, 0.3))
+        assert harness.runner.session.history == ()
+        assert harness.runner.model_state.audio_buffer.pending_byte_count == 5 * FRAME_SAMPLES * 4
+
+
+# --------------------------------------------------------------------------- #
+# A release replayed from a large append keeps later frames' detection state  #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_timeout_release_and_new_turn_in_one_append_keep_turn_state() -> None:
+    w, stop = TurnAction.WAIT, TurnAction.STOP
+    async with duplex_v0_session(
+        actions=[w] * 6 + [w, w] + [stop, w, w, w] + [w] * 10,
+        custom_options={**_JUDGE, "judge_timeout_ms": 400},
+    ) as (harness, _):
+        await send_audio(harness, turn_audio(3, 3))
+        orch = harness.runner.turn_orchestrator
+        assert orch is not None and orch.is_held
+        assert len(harness.port.submissions) == 2
+
+        # One append: silence reaches the judge timeout (release), then the caller
+        # barges in and finishes a new 4-frame utterance.
+        await send_audio(harness, np.concatenate([silent(2), voiced(4, 0.3)]))
+        assert orch.is_held is False
+
+        # Quiet after that utterance starts its speculative reply.
+        await send_audio(harness, silent(3))
+        assert len(harness.port.submissions) == 4
+        assert orch.is_held is True

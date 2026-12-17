@@ -483,14 +483,15 @@ class DuplexV0Plugin(DuplexModelPlugin):
         self,
         *,
         state: DuplexV0PluginSessionState,
-        user_content: object,
+        conversation: Sequence[object],
         payload: Mapping[str, object],
     ) -> None:
-        """Bind a speculatively released user message's content container to its PCM payload."""
-        if not payload.get("audio"):
-            return
-        state.audio_history = [(k, v) for k, v in state.audio_history if not any(x is user_content for x in k)]
-        state.audio_history.append(((user_content,), dict(payload)))
+        """Bind the unanswered user messages a released speculative reply answered to its PCM.
+
+        The released snapshot can merge earlier committed audio, so every
+        unanswered audio message shares the one payload, as on the commit path.
+        """
+        self._bind_audio_history({"conversation": conversation}, state=state, payload=payload)
 
     def _bind_audio_history(
         self, config: Mapping[str, object], *, state: DuplexV0PluginSessionState, payload: Mapping[str, object]

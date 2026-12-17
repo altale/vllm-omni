@@ -268,7 +268,11 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
                 await self.withdraw_held("user_continued")
                 return
             if vad_result.speculative_action == "release":
-                await self._release_reply(reply, vad_result.speculative_release_reason or "timeout")
+                # The detector reset its turn counters at that frame and has since
+                # scored the rest of the append: resetting again here would erase them.
+                await self._release_reply(
+                    reply, vad_result.speculative_release_reason or "timeout", detector_reset=True
+                )
                 return
         reply = self._reply
         if (
@@ -638,37 +642,37 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
                 {"request_id": judge_req_id},
             )
 
-    async def _release_reply(self, reply: _Reply, reason: str) -> None:
+    async def _release_reply(self, reply: _Reply, reason: str, *, detector_reset: bool = False) -> None:
         if self._reply is not reply or not reply.held:
             return
         reply.held = False
         self._cancel_timers(reply)
         judge_id, reply.judge_request_id = reply.judge_request_id, None
         try:
-            await self._start_released_reply(reply, reason)
+            await self._start_released_reply(reply, reason, detector_reset=detector_reset)
         finally:
             # After the reply has started: the judge's abort RPC must not delay first audio.
             if judge_id is not None:
                 self._plugin.unmark_stage0_only_request(judge_id)
                 await self._host.release_owned_request(stage_id=0, request_id=judge_id, abort=not reply.judge_decided)
 
-    async def _start_released_reply(self, reply: _Reply, reason: str) -> None:
+    async def _start_released_reply(self, reply: _Reply, reason: str, *, detector_reset: bool) -> None:
         if not self._is_live_reply(reply):
             await self._teardown_reply(reply, abort=True)
             return
 
-        if self._detector is not None:
+        if self._detector is not None and not detector_reset:
             self._detector.on_reply_released()
 
         assert reply.snapshot_payload is not None
         active_req_id = reply.main_request_id or reply.initial_request_id
-        _, user_content = self._host.commit_released_snapshot(reply.snapshot_payload, active_req_id)
-        if user_content is not None:
-            self._plugin.bind_released_user_audio(
-                state=self._state,
-                user_content=user_content,
-                payload=reply.snapshot_payload,
-            )
+        self._host.commit_released_snapshot(reply.snapshot_payload, active_req_id)
+        conversation = self._host.build_prompt_session().get("conversation")
+        self._plugin.bind_released_user_audio(
+            state=self._state,
+            conversation=conversation if isinstance(conversation, Sequence) else (),
+            payload=reply.snapshot_payload,
+        )
 
         if reply.is_think_phase:
             logger.debug("Duplex session %s: released held Think-First reply (%s)", self._host.session_id, reason)

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import numpy as np
 import pytest
 
 from tests.model_executor.models.duplex_v0.helpers import (
@@ -14,7 +15,6 @@ from tests.model_executor.models.duplex_v0.helpers import (
     duplex_v0_session,
     emit_reply,
     emit_text,
-    encode_f32,
     finish_stage0,
     send_audio,
     silent,
@@ -282,36 +282,46 @@ async def test_judge_mode_falls_back_to_commit_if_speculative_start_failed(singl
 
 
 @pytest.mark.asyncio
-async def test_unreleased_speculative_draft_does_not_mutate_audio_history_and_release_clears_hold_silence() -> None:
-    """Draft does not corrupt prior audio_history; release discards held-window silence."""
+async def test_speculative_turn_merges_committed_unanswered_audio_and_release_consumes_it() -> None:
+    """A commit without a response joins the next speculative turn; release consumes it once."""
     async with duplex_v0_session(
         actions=[TurnAction.WAIT] * 30,
         custom_options={"endpointing": "judge", "think_first": False, "lead_in": False, "judge_timeout_ms": 400},
     ) as (harness, _):
-        await send_audio(harness, voiced(2, 0.2))
-        await harness.run(Commit())
-        prior_content = harness.runner.session.history[0]["content"]
         state = harness.runner.model_state
-        prior_payload: dict[str, object] = {"audio": encode_f32(voiced(2, 0.2)), "format": "pcm_f32le"}
-        harness.manager.plugin.bind_released_user_audio(  # type: ignore[attr-defined]
-            state=state, user_content=prior_content, payload=prior_payload
-        )
-        prior_binding_audio = state.audio_history[0][1]["audio"]
+        committed_audio = voiced(2, 0.2)
+        await send_audio(harness, committed_audio)
+        await harness.run(Commit())
+        assert state.committed_audio_payload is not None
 
-        # Speculative draft starts and is withdrawn -> prior audio_history binding untouched.
+        # The draft answers the committed audio and the new speech as one clip.
         await send_audio(harness, turn_audio(3, 3, amplitude=0.35))
-        assert harness.runner.turn_orchestrator is not None and harness.runner.turn_orchestrator.is_held is True
-        await harness.runner.turn_orchestrator.withdraw_held("test")
-        assert len(state.audio_history) == 1
-        assert state.audio_history[0][1]["audio"] == prior_binding_audio
+        orch = harness.runner.turn_orchestrator
+        assert orch is not None and orch.is_held is True
+        clips = harness.port.submissions[0].prompt["multi_modal_data"]["audio"]
+        assert len(clips) == 1
+        assert len(clips[0][0]) == 8 * FRAME_SAMPLES
+        np.testing.assert_array_equal(clips[0][0][: 2 * FRAME_SAMPLES], committed_audio)
 
-        # Next speculative turn releases on timeout -> held-window silence is discarded.
+        # Withdrawing the draft binds nothing and keeps the commit for the next turn.
+        await orch.withdraw_held("test")
+        assert state.audio_history == []
+        assert state.committed_audio_payload is not None
+
+        # Next speculative turn releases on timeout: the commit is consumed and the
+        # held-window silence is discarded.
         await send_audio(harness, turn_audio(3, 3))
-        assert harness.runner.turn_orchestrator.is_held is True
+        assert orch.is_held is True
         await send_audio(harness, silent(2))
-        assert harness.runner.turn_orchestrator.is_held is False
+        assert orch.is_held is False
+        assert state.committed_audio_payload is None
         assert state.audio_buffer.pending_byte_count == 0
         assert state.input_since_commit is False
+        users = [m["content"] for m in harness.runner.session.history if m.get("role") == "user"]
+        assert len(users) == 2
+        assert len(state.audio_history) == 1
+        keys = state.audio_history[0][0]
+        assert all(any(k is content for k in keys) for content in users)
 
 
 @pytest.mark.asyncio
