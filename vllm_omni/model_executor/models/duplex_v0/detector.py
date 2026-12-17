@@ -251,6 +251,15 @@ class DuplexV0TurnDetector:
     def reset_played(self) -> None:
         self._aligner.reset_played()
 
+    def take_pending(self) -> tuple[np.ndarray, bool]:
+        """Hand over the partial 16 kHz frame kept between appends, with its voicing.
+
+        The frame never reached the controller, so the turn takes it as plain
+        input and the next append starts a fresh frame.
+        """
+        pending, self._pending = self._pending, np.zeros(0, dtype=np.float32)
+        return pending, pending.size > 0 and self._is_voiced(pending)
+
     def reset(self) -> None:
         self._pending = np.zeros(0, dtype=np.float32)
         self._input_resample.reset()

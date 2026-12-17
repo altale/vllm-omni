@@ -535,6 +535,8 @@ class DuplexV0Plugin(DuplexModelPlugin):
 
         messages: list[dict[str, object]] = []
         audios: list[tuple[object, int]] = []
+        # The binding behind each clip in ``audios`` (None for the unbound current turn).
+        audio_bindings: list[tuple[tuple[object, ...], dict[str, object]] | None] = []
         seen: set[int] = set()
         for msg in history:
             if not isinstance(msg, Mapping):
@@ -549,6 +551,7 @@ class DuplexV0Plugin(DuplexModelPlugin):
                 if binding is not None and id(binding[0]) not in seen:
                     seen.add(id(binding[0]))
                     audios.append((self.decode_pcm_f32(binding[1]), STEP_AUDIO_INPUT_SAMPLE_RATE_HZ))
+                    audio_bindings.append(binding)
                     messages.append({"role": "user", "content": [{"type": "audio"}]})
                 other_text = [p for p in content if isinstance(p, Mapping) and p.get("type") == "text"]
                 if other_text:
@@ -558,8 +561,13 @@ class DuplexV0Plugin(DuplexModelPlugin):
 
         if payload.get("audio") and not current_in_history:
             audios.append((self.decode_pcm_f32(payload), STEP_AUDIO_INPUT_SAMPLE_RATE_HZ))
+            audio_bindings.append(None)
             messages.append({"role": "user", "content": [{"type": "audio"}]})
         messages, audios = _cap_audio_turns(messages, audios, max_audios=self._options.max_history_turns + 1)
+        # The window only slides forward and deleted turns never return, so PCM
+        # outside this prompt is never read again (upstream trims its history).
+        kept = {id(b) for b in audio_bindings[len(audio_bindings) - len(audios) :] if b is not None}
+        state.audio_history = [b for b in state.audio_history if id(b) in kept]
         return {
             **config,
             "_step_audio_messages": messages,

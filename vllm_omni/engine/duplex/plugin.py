@@ -13,6 +13,7 @@ loaded once by ``DuplexOmniEngine`` and handed to ``DuplexOrchestrator`` /
 from __future__ import annotations
 
 import asyncio
+import enum
 import hashlib
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
@@ -338,7 +339,12 @@ class DuplexTurnOrchestrationHost(ABC):
     def ensure_assistant_text_separator(self) -> None: ...
 
     @abstractmethod
-    def fail_active_response(self, code: str, message: str) -> None: ...
+    def fail_active_response(self, code: str, message: str, *, request_id: str | None = None) -> None:
+        """Report ``code`` and end the active response.
+
+        With ``request_id``, do nothing unless that request still serves the
+        session, so a failure reported late cannot end a newer response.
+        """
 
     @abstractmethod
     def rollback_user_turn_for_response(self, response_id: str | None) -> bytes: ...
@@ -348,6 +354,17 @@ class DuplexTurnOrchestrationHost(ABC):
 
     @abstractmethod
     def trim_interrupted_assistant_word(self, response_id: str | None) -> bool: ...
+
+
+class CommittedTurnStart(enum.Enum):
+    """Outcome of ``DuplexTurnOrchestrator.maybe_start_committed_turn``."""
+
+    #: The orchestrator left the turn to the runner's default append path.
+    NOT_HANDLED = "not_handled"
+    #: The orchestrator owns the turn; the runner consumes its committed input.
+    STARTED = "started"
+    #: The orchestrator took the turn but could not submit it; the input stays retryable.
+    FAILED = "failed"
 
 
 class DuplexTurnOrchestrator(ABC):
@@ -384,6 +401,15 @@ class DuplexTurnOrchestrator(ABC):
     def reset_turn_detection(self) -> None:
         return None
 
+    def take_input_tail(self) -> dict[str, object] | None:
+        """Return (and forget) input the detector holds back as an append payload.
+
+        A detector that frames input keeps a partial frame between appends. A
+        client commit buffers it first so the turn keeps the whole utterance.
+        The payload carries ``audio``, ``format``, ``sample_rate_hz`` and ``is_speech``.
+        """
+        return None
+
     def on_stage_output_orchestrator(self, *, request_id: str, stage_id: int, output: object, finished: bool) -> bool:
         del request_id, stage_id, output, finished
         return False
@@ -411,15 +437,17 @@ class DuplexTurnOrchestrator(ABC):
         payload: dict[str, object],
         *,
         fence: DuplexFence,
-    ) -> tuple[bool, str | None]:
+    ) -> tuple[CommittedTurnStart, str | None]:
         """Optionally intercept a committed turn.
 
-        Returns ``(handled, response_id)``: when ``handled`` is ``True`` the
-        runner will not fall through to the default ``_start_append`` path
-        (even if ``response_id`` is ``None`` due to a handled submission failure).
+        Returns ``(outcome, response_id)``. ``NOT_HANDLED`` falls through to the
+        default ``_start_append`` path. ``STARTED`` consumes the committed input,
+        with ``response_id`` set when a response opened. ``FAILED`` means the
+        orchestrator reported the error and opened no response: the runner keeps
+        the committed input for a retry and drops the response's reserved options.
         """
         del payload, fence
-        return False, None
+        return CommittedTurnStart.NOT_HANDLED, None
 
     async def before_barge_in(self, *, response_id: str | None, reason: str) -> tuple[bool, int | None]:
         del response_id, reason
@@ -1709,6 +1737,7 @@ def coerce_int(value: object) -> int | None:
 
 
 __all__ = [
+    "CommittedTurnStart",
     "DefaultDuplexModelSessionState",
     "DuplexDataPlane",
     "DuplexDataPlaneContext",

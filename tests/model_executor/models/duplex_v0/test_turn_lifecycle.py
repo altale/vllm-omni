@@ -1,0 +1,343 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+"""Pure-CPU runner tests for duplex_v0 turn admission, Realtime input state and failures."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+import pytest
+
+from tests.model_executor.models.duplex_v0.helpers import (
+    drain_events,
+    duplex_v0_session,
+    emit_reply,
+    emit_text,
+    finish_stage0,
+    send_audio,
+    silent,
+    turn_audio,
+    voiced,
+)
+from vllm_omni.engine.duplex.commands import AckPlayback, ClearInput, Commit, CreateResponse
+from vllm_omni.model_executor.models.duplex_v0 import FRAME_SAMPLES, TurnAction
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+_JUDGE = {"endpointing": "judge", "think_first": False, "lead_in": False, "judge_timeout_ms": 1600}
+
+
+def _types(events: list[dict[str, object]]) -> list[object]:
+    return [ev.get("type") for ev in events]
+
+
+def _prompt_audio(submission: Any) -> np.ndarray:
+    return np.asarray(submission.prompt["multi_modal_data"]["audio"][-1][0], dtype=np.float32)
+
+
+async def _finish_text_turn(harness: Any, text: str) -> list[dict[str, object]]:
+    sub = harness.port.submissions[-1]
+    emit_text(harness, sub.context.request_id, text, final_stage_id=sub.context.final_stage_id, finished=True)
+    await harness.settle()
+    return drain_events(harness)
+
+
+# --------------------------------------------------------------------------- #
+# Text-only turns register Stage 0 as their final stage                       #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("think_first", [False, True])
+@pytest.mark.parametrize("trigger", ["commit_create", "response_create"])
+async def test_text_only_committed_turn_ends_at_stage0(think_first: bool, trigger: str) -> None:
+    async with duplex_v0_session(
+        custom_options={"endpointing": "manual", "think_first": think_first, "lead_in": False},
+        modalities=["text"],
+    ) as (harness, _):
+        for turn in range(2):
+            drain_events(harness)
+            await send_audio(harness, voiced(3))
+            if trigger == "commit_create":
+                await harness.run(Commit(create_response=True))
+            else:
+                await harness.run(Commit())
+                await harness.run(CreateResponse())
+            assert len(harness.port.submissions) == turn + 1
+            sub = harness.port.submissions[-1]
+            assert sub.context.final_stage_id == 0
+            assert sub.prompt.get("additional_information") == {"skip_token2wav": [True]}
+
+            events = await _finish_text_turn(harness, f"answer {turn}")
+            assert "response.done" in _types(events)
+            assert not any(ev.get("type") == "response.output_audio.delta" for ev in events)
+            assert harness.runner.session.active_response_id is None
+        assert all(s.context.stage_id == 0 for s in harness.port.submissions)
+
+
+# --------------------------------------------------------------------------- #
+# response.create modality overrides reach turn planning                      #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_response_create_text_override_plans_text_turn_then_restores_audio_default() -> None:
+    async with duplex_v0_session(
+        custom_options={"endpointing": "manual", "think_first": True, "lead_in": True},
+    ) as (harness, _):
+        await send_audio(harness, voiced(3))
+        await harness.run(Commit())
+        await harness.run(CreateResponse(options={"modalities": ["text"]}))
+        sub = harness.port.submissions[-1]
+        assert "think-turn" not in sub.context.request_id
+        assert sub.context.final_stage_id == 0
+        assert sub.prompt.get("additional_information") == {"skip_token2wav": [True]}
+        events = await _finish_text_turn(harness, "text only")
+        created = next(ev for ev in events if ev.get("type") == "response.created")
+        assert created["response"]["modalities"] == ["text"]  # type: ignore[index]
+        assert "response.done" in _types(events)
+        assert len(harness.port.submissions) == 1
+
+        # The override was one-shot: the next turn plans Think-First audio again.
+        await send_audio(harness, voiced(3))
+        await harness.run(Commit())
+        await harness.run(CreateResponse())
+        assert "think-turn" in harness.port.submissions[1].context.request_id
+        assert list(harness.runner.session.config.resolved_modalities) == ["text", "audio"]
+
+
+@pytest.mark.asyncio
+async def test_response_create_audio_override_plans_think_first_in_text_session() -> None:
+    async with duplex_v0_session(
+        custom_options={"endpointing": "manual", "think_first": True, "lead_in": False},
+        modalities=["text"],
+    ) as (harness, _):
+        await send_audio(harness, voiced(3))
+        await harness.run(Commit())
+        await harness.run(CreateResponse(options={"modalities": ["text", "audio"]}))
+        sub = harness.port.submissions[-1]
+        assert "think-turn" in sub.context.request_id
+        assert list(harness.runner.session.response_config.resolved_modalities) == ["text", "audio"]
+        assert list(harness.runner.session.config.resolved_modalities) == ["text"]
+
+
+# --------------------------------------------------------------------------- #
+# A failed committed-turn submission keeps the input retryable                #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_failed_committed_turn_submission_keeps_audio_and_clears_response_options() -> None:
+    async with duplex_v0_session(
+        custom_options={"endpointing": "manual", "think_first": True, "lead_in": False},
+    ) as (harness, _):
+        await send_audio(harness, voiced(3))
+        await harness.run(Commit())
+        drain_events(harness)
+
+        harness.port.fail_submit = RuntimeError("stage0_busy")
+        await harness.run(CreateResponse(options={"modalities": ["text"]}))
+        harness.port.fail_submit = None
+        events = drain_events(harness)
+        assert any(ev.get("type") == "error" for ev in events)
+        assert "response.created" not in _types(events)
+        session = harness.runner.session
+        assert session.active_response_id is None
+        assert harness.runner.model_state.committed_audio_payload is not None
+        assert len(harness.port.submissions) == 0
+
+        # The retry carries options again and answers the same committed audio.
+        await harness.run(CreateResponse(options={"modalities": ["text"]}))
+        events = drain_events(harness)
+        assert not any(ev.get("type") == "error" for ev in events)
+        assert "response.created" in _types(events)
+        assert len(harness.port.submissions) == 1
+        assert len(_prompt_audio(harness.port.submissions[0])) == 3 * FRAME_SAMPLES
+        assert len([m for m in session.history if m.get("role") == "user"]) == 1
+        events = await _finish_text_turn(harness, "retried")
+        assert "response.done" in _types(events)
+        assert harness.runner.model_state.committed_audio_payload is None
+
+
+# --------------------------------------------------------------------------- #
+# A released speculative reply commits the Realtime input item                #
+# --------------------------------------------------------------------------- #
+
+
+async def _release_judge_turn(harness: Any, text: str) -> list[dict[str, object]]:
+    # Leading silence lets the detector report the onset (speech_started).
+    await send_audio(harness, np.concatenate([silent(6), turn_audio(3, 3)]))
+    main, judge = harness.port.submissions[-2], harness.port.submissions[-1]
+    emit_reply(harness, main.context.request_id, text, finished=True)
+    finish_stage0(harness, judge.context.request_id, "yes")
+    await harness.settle()
+    events = drain_events(harness)
+    resp_id = harness.runner.session.last_response_id
+    await harness.run(AckPlayback(response_id=resp_id, played_ms=300, committed_ms=300))
+    return events
+
+
+@pytest.mark.asyncio
+async def test_released_speculative_reply_commits_the_speech_started_item() -> None:
+    async with duplex_v0_session(actions=[TurnAction.WAIT] * 40, custom_options=_JUDGE) as (harness, _):
+        drain_events(harness)
+        for _turn in range(2):
+            events = await _release_judge_turn(harness, "Released.")
+            started = [ev for ev in events if ev.get("type") == "input_audio_buffer.speech_started"]
+            stopped = [ev for ev in events if ev.get("type") == "input_audio_buffer.speech_stopped"]
+            committed = [ev for ev in events if ev.get("type") == "input_audio_buffer.committed"]
+            assert len(started) == len(stopped) == len(committed) == 1
+            assert started[0]["item_id"] == stopped[0]["item_id"] == committed[0]["item_id"]
+
+            projector = harness.runner.out.projector
+            assert projector.input_speech_started is False
+            assert projector.active_input_item_id is None
+            assert projector.input_audio_buffer_has_audio is False
+            assert projector.pending_commit_item_ids == []
+
+        await harness.run(Commit())
+        events = drain_events(harness)
+        assert "input_audio_buffer.committed" not in _types(events)
+        assert any(ev.get("type") == "error" and ev["error"]["code"] == "input_audio_buffer_empty" for ev in events)  # type: ignore[index]
+
+
+# --------------------------------------------------------------------------- #
+# A client commit keeps the detector's partial frame                          #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("samples", [FRAME_SAMPLES // 2, 2 * FRAME_SAMPLES + 333, 2 * FRAME_SAMPLES])
+async def test_client_commit_includes_detector_partial_frame(samples: int) -> None:
+    async with duplex_v0_session(
+        actions=[TurnAction.WAIT] * 10,
+        custom_options={"endpointing": "controller", "think_first": False, "lead_in": False},
+    ) as (harness, _):
+        audio = voiced(3)[:samples]
+        await send_audio(harness, audio)
+        await harness.run(Commit())
+        assert not any(ev.get("type") == "error" for ev in drain_events(harness))
+        await harness.run(CreateResponse())
+        np.testing.assert_array_equal(_prompt_audio(harness.port.submissions[-1]), audio)
+        detector = harness.runner.turn_orchestrator._detector  # type: ignore[union-attr]
+        assert detector._pending.size == 0
+
+
+@pytest.mark.asyncio
+async def test_clear_drops_detector_partial_frame() -> None:
+    async with duplex_v0_session(
+        actions=[TurnAction.WAIT] * 10,
+        custom_options={"endpointing": "controller", "think_first": False, "lead_in": False},
+    ) as (harness, _):
+        await send_audio(harness, voiced(1, 0.4)[: FRAME_SAMPLES // 2])
+        await harness.run(ClearInput())
+        audio = voiced(2, 0.2)
+        await send_audio(harness, audio)
+        await harness.run(Commit())
+        await harness.run(CreateResponse())
+        np.testing.assert_array_equal(_prompt_audio(harness.port.submissions[-1]), audio)
+
+
+# --------------------------------------------------------------------------- #
+# Retained PCM follows the prompt's history window                           #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_history_turns", [0, 1, 3])
+async def test_released_turn_pcm_is_bounded_by_history_window(max_history_turns: int) -> None:
+    async with duplex_v0_session(
+        actions=[TurnAction.WAIT] * 80,
+        custom_options={**_JUDGE, "max_history_turns": max_history_turns},
+    ) as (harness, _):
+        state = harness.runner.model_state
+        for _turn in range(5):
+            await _release_judge_turn(harness, "Reply.")
+            # The draft prunes to its window; the release then binds its own turn.
+            assert len(state.audio_history) <= max_history_turns + 1
+        history_user = [m["content"] for m in harness.runner.session.history if m.get("role") == "user"]
+        for keys, _payload in state.audio_history:
+            assert any(any(k is content for content in history_user) for k in keys)
+
+        # A deleted user turn drops its PCM at the next prompt.
+        history, item_ids = harness.runner.session.history_for_prompt()
+        deleted_id, deleted_content = next(
+            (item_id, message["content"])
+            for message, item_id in reversed(list(zip(history, item_ids)))
+            if message.get("role") == "user" and item_id is not None
+        )
+        harness.runner.session.delete_history_item(deleted_id)
+        await send_audio(harness, turn_audio(3, 3))
+        assert not any(any(k is deleted_content for k in keys) for keys, _ in state.audio_history)
+
+
+# --------------------------------------------------------------------------- #
+# Main-request failure racing a judge release                                #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("think_first", [False, True])
+async def test_main_failure_queued_behind_judge_release_fails_released_response(think_first: bool) -> None:
+    async with duplex_v0_session(
+        actions=[TurnAction.WAIT] * 30,
+        custom_options={**_JUDGE, "think_first": think_first},
+    ) as (harness, _):
+        await send_audio(harness, turn_audio(3, 3))
+        orch = harness.runner.turn_orchestrator
+        assert orch is not None and orch.is_held
+        main, judge = harness.port.submissions[0], harness.port.submissions[1]
+        drain_events(harness)
+
+        # Both land on the mailbox before either is handled: the release runs first.
+        finish_stage0(harness, judge.context.request_id, "yes")
+        harness.runner.on_stage_failure(0, RuntimeError("main_oom"), request_id=main.context.request_id)
+        await harness.settle()
+
+        events = drain_events(harness)
+        types = _types(events)
+        assert "response.created" in types
+        assert "error" in types
+        assert types.index("response.created") < types.index("error")
+        assert harness.runner.session.active_response_id is None
+        assert orch.is_held is False
+        assert orch._reply is None  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_main_failure_handled_before_release_withdraws_draft() -> None:
+    async with duplex_v0_session(actions=[TurnAction.WAIT] * 30, custom_options=_JUDGE) as (harness, _):
+        await send_audio(harness, turn_audio(3, 3))
+        main = harness.port.submissions[0]
+        drain_events(harness)
+        harness.runner.on_stage_failure(0, RuntimeError("main_oom"), request_id=main.context.request_id)
+        await harness.settle()
+        orch = harness.runner.turn_orchestrator
+        assert orch is not None and orch.is_held is False
+        types = _types(drain_events(harness))
+        assert "response.created" not in types
+        assert "error" not in types
+        assert harness.runner.model_state.audio_buffer.pending_byte_count > 0
+
+
+@pytest.mark.asyncio
+async def test_stale_main_failure_does_not_end_newer_response() -> None:
+    async with duplex_v0_session(actions=[TurnAction.WAIT] * 40, custom_options=_JUDGE) as (harness, _):
+        await _release_judge_turn(harness, "First.")
+        first_main = harness.port.submissions[0].context.request_id
+
+        await send_audio(harness, turn_audio(3, 3))
+        main2, judge2 = harness.port.submissions[2], harness.port.submissions[3]
+        emit_text(harness, main2.context.request_id, "Second")
+        finish_stage0(harness, judge2.context.request_id, "yes")
+        await harness.settle()
+        active = harness.runner.session.active_response_id
+        assert active is not None
+        drain_events(harness)
+
+        harness.runner._post_memory_event("main_error", {"request_id": first_main, "error": RuntimeError("late")})
+        await harness.settle()
+        assert harness.runner.session.active_response_id == active
+        assert "error" not in _types(drain_events(harness))

@@ -92,6 +92,7 @@ from vllm_omni.engine.duplex.events import (
     TurnEvent,
 )
 from vllm_omni.engine.duplex.plugin import (
+    CommittedTurnStart,
     DuplexModelPlugin,
     DuplexModelSessionState,
     DuplexTurnOrchestrationHost,
@@ -1502,6 +1503,7 @@ class DuplexSessionRunner:
                 task.add_done_callback(lambda _done: release())
         elif isinstance(command, Commit):
             session.release_pending_turn()
+            await self._append_turn_detection_tail()
             resolved = resolve_commit(projector, command)
             self._emit_events(resolved.events)
             if resolved.reset_vad:
@@ -2041,7 +2043,17 @@ class DuplexSessionRunner:
         session.release_buffered_input_bytes()
         model_state.input_since_commit = False
         model_state.speech_since_commit = False
-        realtime_item_id = f"item_{uuid.uuid4().hex}"
+        # Commit like a client or VAD commit: keep the speech_started item id and
+        # clear the projection's input state. The explicit id skips the empty-buffer
+        # check, since the held snapshot is the input.
+        projector = self._require_projector()
+        resolved = resolve_commit(
+            projector,
+            Commit(final=True, realtime_item_id=projector.active_input_item_id or f"item_{uuid.uuid4().hex}"),
+        )
+        self._emit_events(resolved.events)
+        assert resolved.payload is not None
+        realtime_item_id = str(resolved.payload["realtime_item_id"])
         stamped_payload = {**snapshot_payload, "realtime_item_id": realtime_item_id}
         committed = helpers.commit_audio_input(session, realtime_item_id=realtime_item_id, transcript=None)
         self.emit(
@@ -2054,8 +2066,12 @@ class DuplexSessionRunner:
         user_content = committed.message.get("content") if isinstance(committed.message, Mapping) else None
         return response_id, user_content
 
-    def _fail_active_response_from_orchestrator(self, code: str, message: str) -> None:
+    def _fail_active_response_from_orchestrator(
+        self, code: str, message: str, *, request_id: str | None = None
+    ) -> None:
         session = self.session
+        if request_id is not None and request_id not in {session.active_request_id, self.run.stream_request_id}:
+            return
         self._last_committed_user_turn = (None, None, None)
         if session.state == DuplexSessionState.CLOSED:
             return
@@ -2120,6 +2136,15 @@ class DuplexSessionRunner:
             self.model_state.input_since_commit = True
             self.model_state.speech_since_commit = True
         return True
+
+    async def _append_turn_detection_tail(self) -> None:
+        """Buffer the detector's partial frame before a client commit takes the turn."""
+        if self.turn_orchestrator is None:
+            return
+        tail = self.turn_orchestrator.take_input_tail()
+        if not tail:
+            return
+        await self._append_detected_audio({**tail, "type": "input_audio_buffer.append"}, None)
 
     async def _run_turn_detection(
         self, event: dict[str, object]
@@ -4068,14 +4093,17 @@ class DuplexSessionRunner:
             self._input_clock.rekey_placeholder(model_state.committed_audio_operation_id, operation_id)
         model_state.retain_committed_audio(flushed, operation_id=operation_id, reserved_bytes=reserved_bytes)
         if should_create_response:
-            handled = False
+            outcome = CommittedTurnStart.NOT_HANDLED
             orch_response_id: str | None = None
             if self.turn_orchestrator is not None:
-                handled, orch_response_id = await self.turn_orchestrator.maybe_start_committed_turn(
+                outcome, orch_response_id = await self.turn_orchestrator.maybe_start_committed_turn(
                     flushed,
                     fence=session.fence,
                 )
-            if handled:
+            if outcome is CommittedTurnStart.FAILED:
+                # The committed audio stays retained for a response.create retry.
+                session.discard_response_options()
+            elif outcome is CommittedTurnStart.STARTED:
                 if orch_response_id is not None:
                     self._last_committed_user_turn = (
                         orch_response_id,
@@ -4159,11 +4187,16 @@ class DuplexSessionRunner:
             unanswered_source_ids = session.pending_user_source_ids()
             session.reset_unanswered_user_items()
             if self.turn_orchestrator is not None:
-                handled, orch_response_id = await self.turn_orchestrator.maybe_start_committed_turn(
+                outcome, orch_response_id = await self.turn_orchestrator.maybe_start_committed_turn(
                     committed_payload,
                     fence=session.fence,
                 )
-                if handled:
+                if outcome is CommittedTurnStart.FAILED:
+                    # Keep the committed audio and its input items for a retry.
+                    session.restore_unanswered_user_sources(unanswered_source_ids)
+                    session.discard_response_options()
+                    return
+                if outcome is CommittedTurnStart.STARTED:
                     if orch_response_id is not None:
                         item_id = committed_payload.get("realtime_item_id")
                         self._last_committed_user_turn = (
@@ -4195,11 +4228,15 @@ class DuplexSessionRunner:
             unanswered_source_ids = session.pending_user_source_ids()
             session.reset_unanswered_user_items()
             if self.turn_orchestrator is not None:
-                handled, _ = await self.turn_orchestrator.maybe_start_committed_turn(
+                outcome, _ = await self.turn_orchestrator.maybe_start_committed_turn(
                     {"type": "conversation"},
                     fence=session.fence,
                 )
-                if handled:
+                if outcome is CommittedTurnStart.FAILED:
+                    session.restore_unanswered_user_sources(unanswered_source_ids)
+                    session.discard_response_options()
+                    return
+                if outcome is CommittedTurnStart.STARTED:
                     return
             await self._start_append(
                 {"type": "conversation"},
@@ -4688,7 +4725,8 @@ class _RunnerOrchestrationHost(DuplexTurnOrchestrationHost):
             **session.as_public_dict(),
             "conversation": list(history),
             "conversation_item_ids": item_ids,
-            "modalities": list(session.response_config.resolved_modalities),
+            # Planned before begin_response: include reserved response.create options.
+            "modalities": list(session.preview_response_config().resolved_modalities),
         }
         prompt_session.update(self._runner.plugin.extra_prompt_config(session.runtime_config))
         prompt_session["stage_sampling_params"] = self.default_sampling_params()
@@ -4775,8 +4813,8 @@ class _RunnerOrchestrationHost(DuplexTurnOrchestrationHost):
         if transcript and not transcript.endswith(" "):
             self._runner.session.append_assistant_text(" ")
 
-    def fail_active_response(self, code: str, message: str) -> None:
-        self._runner._fail_active_response_from_orchestrator(code, message)
+    def fail_active_response(self, code: str, message: str, *, request_id: str | None = None) -> None:
+        self._runner._fail_active_response_from_orchestrator(code, message, request_id=request_id)
 
     def rollback_user_turn_for_response(self, response_id: str | None) -> bytes:
         return self._runner._rollback_user_turn_for_response(response_id)

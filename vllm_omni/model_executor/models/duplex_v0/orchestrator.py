@@ -31,6 +31,7 @@ from vllm_omni.engine.duplex.contracts import (
     duplex_resource_request_id,
 )
 from vllm_omni.engine.duplex.plugin import (
+    CommittedTurnStart,
     DuplexTurnOrchestrationHost,
     DuplexTurnOrchestrator,
 )
@@ -79,6 +80,10 @@ def _stage0_sampling(default_sampling: tuple[object, ...], **overrides: object) 
             if hasattr(p0, attr):
                 setattr(p0, attr, value)
     return tuple(sampling)
+
+
+class _CommittedTurnSubmitError(Exception):
+    """A committed (non-speculative) turn could not be submitted; no response opened."""
 
 
 @dataclass
@@ -204,6 +209,19 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
         if self._detector is not None:
             self._detector.on_assistant_audio_cleared()
 
+    def take_input_tail(self) -> dict[str, object] | None:
+        if self._detector is None:
+            return None
+        pending, voiced = self._detector.take_pending()
+        if pending.size == 0:
+            return None
+        return {
+            "audio": base64.b64encode(pending.astype("<f4", copy=False).tobytes()).decode("ascii"),
+            "format": "pcm_f32le",
+            "sample_rate_hz": self._plugin.INPUT_SAMPLE_RATE_HZ,
+            "is_speech": voiced,
+        }
+
     def reset_turn_detection(self) -> None:
         if self._detector is not None:
             self._detector.reset()
@@ -233,11 +251,9 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
         if reply.lead_in_request_id == request_id:
             self._host.post_internal("lead_in_error", {"request_id": request_id, "error": exc})
             return True
-        if reply.held and reply.main_request_id == request_id:
-            self._host.post_internal("held_main_error", {"request_id": request_id, "error": exc})
-            return True
-        if reply.is_think_phase and not reply.held and reply.main_request_id == request_id:
-            self._host.post_internal("phase1_error", {"request_id": request_id, "error": exc})
+        if reply.main_request_id == request_id and (reply.held or reply.is_think_phase):
+            # Decided on the mailbox: a judge release queued ahead may change the reply's state.
+            self._host.post_internal("main_error", {"request_id": request_id, "error": exc})
             return True
         return False
 
@@ -286,12 +302,13 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
         payload: dict[str, object],
         *,
         fence: DuplexFence,
-    ) -> tuple[bool, str | None]:
-        """Intercept committed turns when Think-First audio mode is active.
+    ) -> tuple[CommittedTurnStart, str | None]:
+        """Take committed Think-First audio turns and text-only turns.
 
         If a speculative draft is still held, withdraws it first (never cancels a
-        released or playing reply). Submits Phase 1 directly with ``final_stage_id=0``
-        on its very first ``ensure_request``.
+        released or playing reply). Both kinds register their first request with
+        ``final_stage_id=0``: Think-First Phase 1 and a text-only answer end at
+        Stage 0. Plain audio turns stay on the runner's append path.
         """
         if self.is_held:
             await self.withdraw_held("client_commit")
@@ -299,16 +316,19 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
         prompt_session = self._host.build_prompt_session()
         modalities = prompt_session.get("modalities", ("text", "audio"))
         wants_audio = isinstance(modalities, Sequence) and "audio" in modalities
-        if not (self._options.think_first and wants_audio):
-            return False, None
+        if wants_audio and not self._options.think_first:
+            return CommittedTurnStart.NOT_HANDLED, None
 
-        response_id = await self._start_reply(
-            held=False,
-            committed_payload=payload,
-            fence=fence,
-            prompt_session=prompt_session,
-        )
-        return True, response_id
+        try:
+            response_id = await self._start_reply(
+                held=False,
+                committed_payload=payload,
+                fence=fence,
+                prompt_session=prompt_session,
+            )
+        except _CommittedTurnSubmitError:
+            return CommittedTurnStart.FAILED, None
+        return CommittedTurnStart.STARTED, response_id
 
     async def before_barge_in(self, *, response_id: str | None, reason: str) -> tuple[bool, int | None]:
         del reason
@@ -399,10 +419,8 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
                 logger.warning("Endpoint judge %s; releasing speculative turn fail-open", kind)
                 await self._release_reply(reply, kind)
             return True
-        if kind == "held_main_error":
-            if reply is not None and reply.held and payload.get("request_id") == reply.main_request_id:
-                logger.warning("Held speculative main turn failed; withdrawing: %s", payload.get("error"))
-                await self.withdraw_held("main_stage_error")
+        if kind == "main_error":
+            await self._on_main_error(reply, payload.get("request_id"), payload.get("error"))
             return True
         if kind in {"lead_in_error", "lead_in_timeout"}:
             if reply is not None and payload.get("request_id") == reply.lead_in_request_id:
@@ -410,14 +428,25 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
                 await self._abort_lead_in(reply)
                 await self._advance(reply)
             return True
-        if kind == "phase1_error":
-            if reply is not None and payload.get("request_id") == reply.main_request_id:
-                exc = payload.get("error")
-                logger.warning("Think-First Phase 1 failed on stage: %s", exc)
-                await self._teardown_reply(reply, abort=True)
-                self._host.fail_active_response("phase1_failed", f"Think-First Phase 1 failed: {exc}")
-            return True
         return False
+
+    async def _on_main_error(self, reply: _Reply | None, request_id: object, exc: object) -> None:
+        if not isinstance(request_id, str):
+            return
+        if reply is not None and request_id == reply.main_request_id:
+            if reply.held:
+                logger.warning("Held speculative main turn failed; withdrawing: %s", exc)
+                await self.withdraw_held("main_stage_error")
+                return
+            logger.warning("Think-First Phase 1 failed on stage: %s", exc)
+            await self._teardown_reply(reply, abort=True)
+            self._host.fail_active_response("phase1_failed", f"Think-First Phase 1 failed: {exc}")
+            return
+        # A judge release ran before this failure reached the mailbox: the request
+        # now serves the released response, unless a newer turn replaced it.
+        logger.warning("Released speculative main turn failed: %s", exc)
+        self._host.fail_active_response("main_failed", f"Duplex turn failed: {exc}", request_id=request_id)
+        await self._host.release_owned_request(stage_id=0, request_id=request_id, abort=True)
 
     async def cancel_all(self, *, abort: bool = True) -> None:
         reply = self._reply
@@ -539,9 +568,11 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
             if held:
                 # The detector falls back to a plain commit once judge_timeout_ms passes.
                 logger.warning("Speculative main turn submission failed; withdrawing", exc_info=True)
-            elif self._host.is_open and self._host.epoch == fence.epoch:
-                logger.warning("Think-First Phase 1 submission failed: %s", exc, exc_info=True)
-                self._host.fail_active_response("phase1_submit_failed", f"Think-First Phase 1 failed: {exc}")
+            else:
+                if self._host.is_open and self._host.epoch == fence.epoch:
+                    logger.warning("Committed turn submission failed: %s", exc, exc_info=True)
+                    self._host.fail_active_response("turn_submit_failed", f"Duplex turn submission failed: {exc}")
+                raise _CommittedTurnSubmitError from exc
             return None
 
         if not self._is_live_reply(reply):

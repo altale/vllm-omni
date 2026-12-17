@@ -1130,6 +1130,21 @@ class DuplexEngineSession:
     def discard_response_options(self) -> None:
         self._response.pending_options = None
 
+    def preview_response_config(self) -> DuplexSessionConfig:
+        """Return the config the next response runs with, without activating it.
+
+        A turn planned before ``begin_response`` must see the reserved
+        response.create options that the response will apply.
+        """
+        if self._response.active_config is not None:
+            return self._response.active_config
+        options = self._response.pending_options
+        if options is None:
+            return self.config
+        preview = copy.deepcopy(self.config)
+        options.apply_to(preview)
+        return preview
+
     def _activate_response_options(self) -> None:
         options = self._response.pending_options
         self._response.active_config = copy.deepcopy(self.config)
