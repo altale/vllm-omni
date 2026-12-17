@@ -421,6 +421,10 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
                 logger.warning("Endpoint judge %s; releasing speculative turn fail-open", kind)
                 await self._release_reply(reply, kind)
             return True
+        if kind == "release_held":
+            if reply is not None and reply.held and payload.get("request_id") == reply.initial_request_id:
+                await self._release_reply(reply, str(payload.get("reason")))
+            return True
         if kind == "main_error":
             await self._on_main_error(reply, payload.get("request_id"), payload.get("error"))
             return True
@@ -572,7 +576,7 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
             return response_id
 
         if self._options.endpointing != "judge" or not payload.get("audio"):
-            await self._release_reply(reply, "no_judge")
+            self._release_after_append(reply, "no_judge")
             return None
 
         await self._start_judge(reply, payload, default_sampling)
@@ -610,7 +614,7 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
             logger.warning("Endpoint judge submission failed; releasing fail-open", exc_info=True)
             reply.judge_request_id = None
             self._plugin.unmark_stage0_only_request(judge_req_id)
-            await self._release_reply(reply, "judge_submit_failed")
+            self._release_after_append(reply, "judge_submit_failed")
             return
 
         if self._options.judge_request_timeout_s > 0 and self._reply is reply and reply.held:
@@ -620,6 +624,14 @@ class DuplexV0TurnOrchestrator(DuplexTurnOrchestrator):
                 "speculative_judge_timeout",
                 {"request_id": judge_req_id},
             )
+
+    def _release_after_append(self, reply: _Reply, reason: str) -> None:
+        """Release a held reply once the append that started it is fully detected.
+
+        The detector already scored the rest of that append as held. Releasing
+        mid-append would let a reply play over speech it reported as a withdrawal.
+        """
+        self._host.post_internal("release_held", {"request_id": reply.initial_request_id, "reason": reason})
 
     async def _release_reply(self, reply: _Reply, reason: str, *, detector_reset: bool = False) -> None:
         if self._reply is not reply or not reply.held:

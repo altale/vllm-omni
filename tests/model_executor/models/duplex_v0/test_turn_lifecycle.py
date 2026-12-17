@@ -430,3 +430,34 @@ async def test_timeout_release_and_new_turn_in_one_append_keep_turn_state() -> N
         await send_audio(harness, silent(3))
         assert len(harness.port.submissions) == 4
         assert orch.is_held is True
+
+
+# --------------------------------------------------------------------------- #
+# Releases that do not come from a detector frame wait for the append         #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_judge_submit_failure_releases_after_the_append_that_started_it() -> None:
+    async with duplex_v0_session(actions=[TurnAction.WAIT] * 30, custom_options=_JUDGE) as (harness, _):
+        original_submit = harness.port.submit
+
+        async def fail_judge(submission: Any) -> Any:
+            if "judge-" in submission.context.request_id:
+                raise RuntimeError("judge_busy")
+            return await original_submit(submission)
+
+        harness.port.submit = fail_judge  # type: ignore[method-assign]
+        drain_events(harness)
+        # The pause starts the speculative reply; the caller keeps talking in the same append.
+        await send_audio(harness, np.concatenate([turn_audio(3, 3), voiced(2, 0.3)]))
+        orch = harness.runner.turn_orchestrator
+        assert orch is not None and orch.is_held is False
+        assert "response.created" not in _types(drain_events(harness))
+        assert harness.runner.session.active_response_id is None
+        assert harness.runner.model_state.audio_buffer.pending_byte_count == 8 * FRAME_SAMPLES * 4
+
+        # Without further speech, the judge failure releases the reply fail-open.
+        await send_audio(harness, turn_audio(3, 3))
+        assert orch.is_held is False
+        assert "response.created" in _types(drain_events(harness))
