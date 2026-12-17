@@ -21,6 +21,7 @@ from tests.model_executor.models.duplex_v0.helpers import (
     silent,
     turn_audio,
     voiced,
+    was_aborted,
 )
 from vllm_omni.engine.duplex.commands import AckPlayback, ClearInput, Commit, CreateResponse
 from vllm_omni.model_executor.models.duplex_v0 import FRAME_SAMPLES, TurnAction
@@ -494,3 +495,87 @@ async def test_deleting_part_of_a_merged_turn_drops_its_pcm() -> None:
         await harness.run(CreateResponse())
         clips = harness.port.submissions[-1].prompt["multi_modal_data"]["audio"]
         assert [len(a[0]) for a in clips] == [FRAME_SAMPLES]
+
+
+# --------------------------------------------------------------------------- #
+# Invariants                                                                  #
+# --------------------------------------------------------------------------- #
+
+
+def _chunks(samples: np.ndarray, size: int) -> list[np.ndarray]:
+    return [samples[i : i + size] for i in range(0, len(samples), size)]
+
+
+async def _judge_turn_outcome(chunk_size: int) -> tuple[object, ...]:
+    """Run one judge-endpointed turn with the judge answering after all audio arrived."""
+    audio = np.concatenate([silent(6), turn_audio(3, 3), voiced(2, 0.3), silent(3)])
+    async with duplex_v0_session(actions=[TurnAction.WAIT] * 40, custom_options=_JUDGE) as (harness, _):
+        drain_events(harness)
+        for chunk in _chunks(audio, chunk_size):
+            await send_audio(harness, chunk)
+        mains = [s for s in harness.port.submissions if "judge-" not in s.context.request_id]
+        judges = [s for s in harness.port.submissions if "judge-" in s.context.request_id]
+        emit_reply(harness, mains[-1].context.request_id, "Answer.", finished=True)
+        finish_stage0(harness, judges[-1].context.request_id, "yes")
+        await harness.settle()
+        events = drain_events(harness)
+        return (
+            [len(_prompt_audio(s)) for s in mains],
+            len(judges),
+            [m.get("role") for m in harness.runner.session.history],
+            [ev.get("type") for ev in events if str(ev.get("type", "")).startswith("input_audio_buffer.")],
+            "response.done" in _types(events),
+            harness.runner.model_state.audio_buffer.pending_byte_count,
+        )
+
+
+@pytest.mark.asyncio
+async def test_same_pcm_in_different_appends_gives_the_same_turn() -> None:
+    expected = await _judge_turn_outcome(10**9)  # one append
+    for chunk_size in (FRAME_SAMPLES, FRAME_SAMPLES // 2, 777, 3 * FRAME_SAMPLES + 5):
+        assert await _judge_turn_outcome(chunk_size) == expected, chunk_size
+
+
+@pytest.mark.asyncio
+async def test_released_input_is_consumed_once() -> None:
+    async with duplex_v0_session(actions=[TurnAction.WAIT] * 60, custom_options=_JUDGE) as (harness, _):
+        await send_audio(harness, voiced(2, 0.2))
+        await harness.run(Commit())  # committed, unanswered
+        await _release_judge_turn(harness, "First.")
+        await _release_judge_turn(harness, "Second.")
+        session = harness.runner.session
+        assert harness.runner.model_state.committed_audio_payload is None
+        assert [m.get("role") for m in session.history].count("user") == 3
+        assert [m.get("role") for m in session.history].count("assistant") == 2
+        mains = [s for s in harness.port.submissions if "judge-" not in s.context.request_id]
+        # Turn 1 answers the commit and its speech; turn 2 hears only its own speech.
+        assert len(_prompt_audio(mains[1])) == 3 * FRAME_SAMPLES + 3 * FRAME_SAMPLES
+
+        submitted = len(harness.port.submissions)
+        drain_events(harness)
+        await harness.run(CreateResponse())
+        assert len(harness.port.submissions) == submitted
+        assert "response.created" not in _types(drain_events(harness))
+
+
+@pytest.mark.asyncio
+async def test_shutdown_releases_every_submitted_request_and_timer() -> None:
+    async with duplex_v0_session(
+        actions=[TurnAction.WAIT] * 40,
+        custom_options={**_JUDGE, "think_first": True, "lead_in": True, "judge_request_timeout_s": 5.0},
+        auto_shutdown=False,
+    ) as (harness, _):
+        await send_audio(harness, np.concatenate([silent(6), turn_audio(3, 3)]))
+        orch = harness.runner.turn_orchestrator
+        assert orch is not None and orch.is_held
+        reply = orch._reply  # type: ignore[attr-defined]
+        timer = reply.judge_timer
+        assert timer is not None
+        submitted = {s.context.request_id for s in harness.port.submissions}
+        assert len(submitted) >= 2
+
+        await harness.manager.shutdown()
+        assert timer.cancelled()
+        assert orch._reply is None  # type: ignore[attr-defined]
+        for request_id in submitted:
+            assert was_aborted(harness, request_id), request_id

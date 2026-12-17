@@ -308,6 +308,16 @@ class DuplexV0TurnDetector:
         segments: list[TurnDetectionSegment] = []
         acc_frames: list[np.ndarray] = []
         acc_result: TurnDetectionResult | None = None
+        last_is_speech: bool | None = None
+
+        def flush() -> None:
+            nonlocal acc_frames, acc_result
+            chunk = np.concatenate(acc_frames) if len(acc_frames) > 1 else acc_frames[0]
+            encoded = base64.b64encode(chunk.astype("<f4", copy=False).tobytes()).decode("ascii")
+            assert acc_result is not None
+            segments.append(TurnDetectionSegment(audio=encoded, result=acc_result))
+            acc_frames, acc_result = [], None
+
         for idx in range(total_full):
             frame = combined[idx * FRAME_SAMPLES : (idx + 1) * FRAME_SAMPLES]
             result, active, held = await self._step_frame(
@@ -316,6 +326,12 @@ class DuplexV0TurnDetector:
                 held=held,
                 in_segment_frames=len(acc_frames),
             )
+            if acc_frames and result.is_speech != last_is_speech:
+                # A segment carries one is_speech flag. Without this cut, silence
+                # before an onset would be buffered as speech in a large append
+                # but dropped when the same audio arrives frame by frame.
+                flush()
+            last_is_speech = result.is_speech
             acc_frames.append(frame)
             acc_result = self._merge_result(acc_result, result)
             if (
@@ -324,11 +340,7 @@ class DuplexV0TurnDetector:
                 or result.overlap_action == "barge_in"
                 or idx == total_full - 1
             ):
-                chunk = np.concatenate(acc_frames) if len(acc_frames) > 1 else acc_frames[0]
-                encoded = base64.b64encode(chunk.astype("<f4", copy=False).tobytes()).decode("ascii")
-                assert acc_result is not None
-                segments.append(TurnDetectionSegment(audio=encoded, result=acc_result))
-                acc_frames, acc_result = [], None
+                flush()
         return segments
 
     async def _step_frame(
@@ -427,7 +439,8 @@ class DuplexV0TurnDetector:
         turn_buffering = (not next_active and self._turn_voiced > 0) or next_held
         return (
             TurnDetectionResult(
-                is_speech=bool(is_voiced or turn_buffering or overlap_action == "barge_in"),
+                # The committing frame still belongs to the turn it ends.
+                is_speech=bool(is_voiced or turn_buffering or should_commit or overlap_action == "barge_in"),
                 speech_active=bool(is_voiced or (turn_buffering and not should_commit)),
                 speech_started=bool(new_onset and not next_active),
                 speech_stopped=bool(should_commit),
