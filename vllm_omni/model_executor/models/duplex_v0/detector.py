@@ -268,9 +268,13 @@ class DuplexV0TurnDetector:
         return pending, pending.size > 0 and self._is_voiced(pending)
 
     def reset(self) -> None:
+        """Start input turn detection afresh.
+
+        The assistant stream belongs to the reply, which an input reset does not
+        end: ``on_assistant_audio_cleared`` drops it when the reply is cleared.
+        """
         self._pending = np.zeros(0, dtype=np.float32)
         self._input_resample.reset()
-        self._aligner.clear()
         self._turn_voiced = 0
         self._silence_frames = 0
         self._voiced_run = 0

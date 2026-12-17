@@ -24,7 +24,15 @@ from tests.model_executor.models.duplex_v0.helpers import (
     voiced,
     was_aborted,
 )
-from vllm_omni.engine.duplex.commands import AckPlayback, BargeIn, ClearInput, Commit, CreateResponse, DeleteItem
+from vllm_omni.engine.duplex.commands import (
+    AckPlayback,
+    BargeIn,
+    ClearInput,
+    Commit,
+    CreateResponse,
+    DeleteItem,
+    UpdateSession,
+)
 from vllm_omni.model_executor.models.duplex_v0 import FRAME_SAMPLES, TurnAction
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -799,3 +807,67 @@ async def test_false_start_does_not_restore_deleted_answered_input(speculative: 
         peaks = _buffer_frame_peaks(harness)
         assert 0.2 not in peaks
         assert len(peaks) == (6 if speculative else 3)
+
+
+# --------------------------------------------------------------------------- #
+# A session.update while a reply is held withdraws the draft                  #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_session_update_withdraws_a_held_reply_planned_with_the_old_config() -> None:
+    async with duplex_v0_session(actions=[TurnAction.WAIT] * 60, custom_options=_JUDGE, modalities=["text"]) as (
+        harness,
+        _,
+    ):
+        await send_audio(harness, np.concatenate([silent(6), turn_audio(3, 3)]))
+        orch = harness.runner.turn_orchestrator
+        assert orch is not None and orch.is_held
+        main, judge = harness.port.submissions[-2], harness.port.submissions[-1]
+        assert main.context.final_stage_id == 0
+
+        await harness.run(UpdateSession(patch={"output_modalities": ["audio"]}))
+        assert not orch.is_held
+        assert was_aborted(harness, main.context.request_id)
+        drain_events(harness)
+        finish_stage0(harness, judge.context.request_id, "yes")
+        await harness.settle()
+        assert "response.created" not in _types(drain_events(harness))
+
+        # The caller's turn is answered under the new config once the quiet runs out.
+        await send_audio(harness, silent(20))
+        answer = harness.port.submissions[-1]
+        assert answer.context.request_id != main.context.request_id
+        assert answer.context.final_stage_id == 1
+        emit_reply(harness, answer.context.request_id, "Answer.", finished=True)
+        await harness.settle()
+        assert "response.done" in _types(drain_events(harness))
+
+
+# --------------------------------------------------------------------------- #
+# Clearing input keeps the playing reply's measured playback                  #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_clear_input_keeps_playback_measured_for_barge_in() -> None:
+    async with duplex_v0_session(
+        actions=[*START_ACTIONS, *([TurnAction.WAIT] * 60)],
+        custom_options={"endpointing": "controller", "think_first": False, "lead_in": False, "false_start_ms": 2000},
+    ) as (harness, _):
+        await send_audio(harness, turn_audio())
+        req_id = harness.port.submissions[0].context.request_id
+        emit_reply(harness, req_id, "alpha beta gamma delta", samples=96000, amp=0.3, finished=False)
+        await harness.settle()
+        orch = harness.runner.turn_orchestrator
+        assert orch is not None
+        for _ in range(40):  # 3.2 s played, no playback ACK
+            await send_audio(harness, silent(1))
+        played = orch._assistant_played_ms  # type: ignore[attr-defined]
+        assert played >= 2000
+
+        await harness.run(ClearInput())
+        assert orch._assistant_played_ms == played  # type: ignore[attr-defined]
+        await harness.run(BargeIn())
+        assert harness.runner.session.history == ()
+        assert harness.runner.model_state.audio_buffer.pending_byte_count == 0

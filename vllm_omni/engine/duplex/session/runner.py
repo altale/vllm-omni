@@ -1558,7 +1558,17 @@ class DuplexSessionRunner:
                 await self.control.on_turn_signal(payload)
                 self._maybe_rearm_playback_deferred_silence()
         elif isinstance(command, UpdateSession):
+            config_generation = session.config_generation
             await self.control.on_session_update(dict(command.patch), realtime_event_id=command.event_id)
+            if (
+                self.turn_orchestrator is not None
+                and self.turn_orchestrator.is_held
+                and session.config_generation != config_generation
+            ):
+                # The held draft was planned with the old config (modalities, final
+                # stage, instructions). Withdraw it: the caller's speech stays buffered
+                # and the turn is answered under the new config.
+                await self.turn_orchestrator.withdraw_held("session_updated")
             self._maybe_rearm_playback_deferred_silence()
         elif isinstance(command, AckPlayback):
             ack_payload = command.payload()
