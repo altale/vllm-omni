@@ -241,9 +241,16 @@ class DuplexV0TurnDetector:
         self._barge_frames.clear()
 
     def on_reply_released(self) -> None:
-        """Clear turn-onset counters once a held speculative reply is released to play."""
+        """Clear turn-onset counters once a held speculative reply is released to play.
+
+        Speech the caller began while the reply was held is still running: keep
+        its frames as barge-in onset, because releasing drops them from the
+        input buffer and a later STOP must restore the whole onset.
+        """
         self._turn_voiced = 0
+        onset = list(self._barge_frames)[len(self._barge_frames) - min(self._voiced_run, len(self._barge_frames)) :]
         self._barge_frames.clear()
+        self._barge_frames.extend(onset)
 
     def on_playback_ack(self, played_ms: int) -> None:
         self._aligner.note_playback_ack(played_ms)

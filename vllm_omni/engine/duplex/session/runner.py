@@ -2203,6 +2203,22 @@ class DuplexSessionRunner:
     # Append path (was the audio-append branch + start_native_append)    #
     # ------------------------------------------------------------------ #
 
+    async def _before_model_barge_in(self, response_id: str | None, reason: str) -> bool:
+        """Let the turn orchestrator settle an interrupted reply; return whether to skip its history commit."""
+        assert self.turn_orchestrator is not None
+        suppress_commit, ack_played_ms = await self.turn_orchestrator.before_barge_in(
+            response_id=response_id,
+            reason=reason,
+        )
+        if (
+            ack_played_ms is not None
+            and response_id is not None
+            and ack_played_ms > self.session.playback_for_response(response_id).committed_ms
+        ):
+            self.session.acknowledge_playback(ack_played_ms, ack_played_ms, response_id=response_id)
+        self.turn_orchestrator.on_reply_cleared()
+        return suppress_commit
+
     async def _barge_in_for_overlap(self, event: dict[str, object], decision: dict[str, object]) -> bool:
         """Interrupt the model so the user's overlapping speech becomes the turn.
 
@@ -2230,17 +2246,7 @@ class DuplexSessionRunner:
         )
         suppress_commit = False
         if self.turn_orchestrator is not None:
-            suppress_commit, ack_played_ms = await self.turn_orchestrator.before_barge_in(
-                response_id=interrupted_response_id,
-                reason=cancel_reason,
-            )
-            if (
-                ack_played_ms is not None
-                and interrupted_response_id is not None
-                and ack_played_ms > session.playback_for_response(interrupted_response_id).committed_ms
-            ):
-                session.acknowledge_playback(ack_played_ms, ack_played_ms, response_id=interrupted_response_id)
-            self.turn_orchestrator.on_reply_cleared()
+            suppress_commit = await self._before_model_barge_in(interrupted_response_id, cancel_reason)
         cancelled = await self._cancel_active_response(
             self.tasks.active_response_task,
             reason=cancel_reason,
@@ -3472,12 +3478,26 @@ class DuplexSessionRunner:
         )
         if event_type == "response.cancel" and not self._retained_turn_awaits_its_own_response():
             session.release_input_bytes(model_state.clear_committed_audio())
-        self._last_committed_user_turn = (None, None, None)
-        if self.turn_orchestrator is not None:
-            await self.turn_orchestrator.cancel_all(abort=True)
-            self.turn_orchestrator.on_reply_cleared()
+        # A client barge_in interrupts like a detected one: the model's policy
+        # decides what the interrupted turn leaves in history and the input buffer.
+        model_barge_in = event_type == "barge_in" and self.turn_orchestrator is not None
+        interrupted_response_id = session.active_response_id or (
+            session.last_response_id if playback_was_active else None
+        )
+        suppress_commit = False
+        if model_barge_in:
+            suppress_commit = await self._before_model_barge_in(interrupted_response_id, cancel_reason)
+        else:
+            self._last_committed_user_turn = (None, None, None)
+            if self.turn_orchestrator is not None:
+                await self.turn_orchestrator.cancel_all(abort=True)
+                self.turn_orchestrator.on_reply_cleared()
         had_stream = self.run.stream_request_id is not None
-        cancelled = await self._cancel_active_response(self.tasks.active_response_task, reason=cancel_reason)
+        cancelled = await self._cancel_active_response(
+            self.tasks.active_response_task,
+            reason=cancel_reason,
+            suppress_history_commit=suppress_commit,
+        )
         if self.run.closing:
             return
         had_stream = self.model.cancel_data_plane_stream() or had_stream
@@ -3485,7 +3505,8 @@ class DuplexSessionRunner:
             old_epoch = session.epoch
             old_response_id = session.active_response_id
             committed_ms = session.playback.committed_ms
-            helpers.commit_played_response_history(session, old_response_id, committed_ms)
+            if not suppress_commit:
+                helpers.commit_played_response_history(session, old_response_id, committed_ms)
             new_epoch, old_playback, retired = self._advance_epoch()
             if not retired:
                 return
@@ -3506,7 +3527,8 @@ class DuplexSessionRunner:
             old_epoch = session.epoch
             playback_response_id = session.last_response_id
             committed_ms = session.playback.committed_ms
-            helpers.commit_played_response_history(session, playback_response_id, committed_ms)
+            if not suppress_commit:
+                helpers.commit_played_response_history(session, playback_response_id, committed_ms)
             # Generation already finished. A clear or cancel before any
             # committed audio never reaches the playback ACK, so the tool
             # pair would stay inflight and drop out of the next prompt.
@@ -3587,6 +3609,12 @@ class DuplexSessionRunner:
                     "epoch": session.epoch,
                 }
             )
+        if model_barge_in:
+            assert self.turn_orchestrator is not None
+            self.turn_orchestrator.after_barge_in(
+                response_id=interrupted_response_id, reason=cancel_reason, prepend_barge_audio=None
+            )
+            self._last_committed_user_turn = (None, None, None)
         self._settle_cancelled_units(cancel_reason)
         if not await self.model.signal_cancel_fence(cancelled_fence):
             return

@@ -486,6 +486,44 @@ class DuplexV0Plugin(DuplexModelPlugin):
                 p0.stop_token_ids = list(STEP_AUDIO_SPEECH_STOP_TOKEN_IDS)
         return params
 
+    def on_history_item_deleted(self, *, state: DuplexModelSessionState, item_id: str) -> int:
+        """Cut a deleted commit out of the committed audio still awaiting a response.
+
+        Each merged commit is a ``committed_audio_segments`` entry, so the PCM of
+        the remaining commits stays. Without that provenance the whole payload goes.
+        """
+        assert isinstance(state, DuplexV0PluginSessionState)
+        payload = state.mergeable_committed_audio()
+        if payload is None:
+            return 0
+        segments = payload.get("committed_audio_segments")
+        if not isinstance(segments, list):
+            return state.clear_committed_audio() if payload.get("realtime_item_id") == item_id else 0
+        if not any(isinstance(seg, Mapping) and seg.get("item_id") == item_id for seg in segments):
+            return 0
+        try:
+            raw = base64.b64decode(str(payload.get("audio") or ""), validate=True)
+        except ValueError:
+            return state.clear_committed_audio()
+        kept_audio, kept_segments, offset = bytearray(), [], 0
+        for seg in segments:
+            size = seg.get("byte_count") if isinstance(seg, Mapping) else None
+            if not isinstance(size, int) or size <= 0 or offset + size > len(raw):
+                return state.clear_committed_audio()
+            if seg.get("item_id") != item_id:
+                kept_audio.extend(raw[offset : offset + size])
+                kept_segments.append(dict(seg))
+            offset += size
+        if not kept_segments:
+            return state.clear_committed_audio()
+        # Keep the dictionary: a queued append compares it by identity before clearing.
+        payload["audio"] = base64.b64encode(bytes(kept_audio)).decode("ascii")
+        payload["committed_audio_segments"] = kept_segments
+        payload["realtime_item_id"] = kept_segments[-1]["item_id"]
+        old_bytes = state.committed_audio_reserved_bytes
+        state.committed_audio_reserved_bytes = min(old_bytes, len(kept_audio))
+        return old_bytes - state.committed_audio_reserved_bytes
+
     def bind_released_user_audio(
         self,
         *,

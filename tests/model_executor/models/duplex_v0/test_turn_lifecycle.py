@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import base64
 from typing import Any
 
 import numpy as np
@@ -23,7 +24,7 @@ from tests.model_executor.models.duplex_v0.helpers import (
     voiced,
     was_aborted,
 )
-from vllm_omni.engine.duplex.commands import AckPlayback, ClearInput, Commit, CreateResponse
+from vllm_omni.engine.duplex.commands import AckPlayback, BargeIn, ClearInput, Commit, CreateResponse, DeleteItem
 from vllm_omni.model_executor.models.duplex_v0 import FRAME_SAMPLES, TurnAction
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -579,3 +580,100 @@ async def test_shutdown_releases_every_submitted_request_and_timer() -> None:
         assert orch._reply is None  # type: ignore[attr-defined]
         for request_id in submitted:
             assert was_aborted(harness, request_id), request_id
+
+
+def _buffer_frame_peaks(harness: Any) -> list[float]:
+    payload, _ = harness.runner.model_state.audio_buffer.snapshot()
+    if payload is None:
+        return []
+    pcm = np.frombuffer(base64.b64decode(str(payload["audio"])), dtype="<f4")
+    return [round(float(np.abs(pcm[i : i + FRAME_SAMPLES]).max()), 2) for i in range(0, len(pcm), FRAME_SAMPLES)]
+
+
+# --------------------------------------------------------------------------- #
+# Speech that began while the judge decided stays with the caller's next turn #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_speech_started_before_judge_release_reaches_the_barge_in() -> None:
+    w, stop = TurnAction.WAIT, TurnAction.STOP
+    async with duplex_v0_session(actions=[w] * 14 + [stop] + [w] * 10, custom_options=_JUDGE) as (harness, _):
+        await send_audio(harness, np.concatenate([silent(6), turn_audio(3, 3)]))
+        orch = harness.runner.turn_orchestrator
+        assert orch is not None and orch.is_held
+        main, judge = harness.port.submissions[-2], harness.port.submissions[-1]
+        # One voiced frame is below the withdrawal threshold: the reply stays held.
+        await send_audio(harness, voiced(1, 0.11))
+        assert orch.is_held
+        emit_reply(harness, main.context.request_id, "Answer.", samples=48000, amp=0.3, finished=False)
+        finish_stage0(harness, judge.context.request_id, "yes")
+        await harness.settle()
+        assert not orch.is_held
+
+        await send_audio(harness, voiced(1, 0.22))
+        await send_audio(harness, voiced(1, 0.33))  # STOP -> false-start barge-in
+        assert harness.runner.session.history == ()
+        assert _buffer_frame_peaks(harness)[-3:] == [0.11, 0.22, 0.33]
+
+
+# --------------------------------------------------------------------------- #
+# Deleting an unanswered commit removes its PCM from the pending turn         #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deleted", [0, 1])
+async def test_deleting_an_unanswered_commit_drops_its_audio(deleted: int) -> None:
+    async with duplex_v0_session(
+        custom_options={"endpointing": "manual", "think_first": False, "lead_in": False},
+    ) as (harness, _):
+        await send_audio(harness, voiced(2, 0.2))
+        await harness.run(Commit())
+        await send_audio(harness, voiced(3, 0.3))
+        await harness.run(Commit())
+        _history, item_ids = harness.runner.session.history_for_prompt()
+        assert len(item_ids) == 2
+        reserved = harness.runner.session.pending_input_bytes
+        await harness.run(DeleteItem(item_id=str(item_ids[deleted])))
+        kept = 3 if deleted == 0 else 2
+        assert reserved - harness.runner.session.pending_input_bytes == (5 - kept) * FRAME_SAMPLES * 4
+        await harness.run(CreateResponse())
+
+        sub = harness.port.submissions[-1]
+        assert [len(a[0]) for a in sub.prompt["multi_modal_data"]["audio"]] == [kept * FRAME_SAMPLES]
+        assert len([m for m in harness.runner.session.history if m.get("role") == "user"]) == 1
+
+
+# --------------------------------------------------------------------------- #
+# A client barge_in applies the model's interruption policy                   #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("options", "history_roles", "buffer_frames"),
+    [
+        ({"false_start_ms": 2000}, [], 4),  # false start: the question returns to the buffer
+        ({"false_start_ms": 80}, [], 0),  # default: question and answer are forgotten
+        ({"false_start_ms": 80, "keep_interrupted": True}, ["user", "assistant"], 0),
+    ],
+)
+async def test_client_barge_in_applies_the_interruption_policy(
+    options: dict[str, object], history_roles: list[str], buffer_frames: int
+) -> None:
+    async with duplex_v0_session(
+        actions=[*START_ACTIONS, *([TurnAction.WAIT] * 10)],
+        custom_options={"endpointing": "controller", "think_first": False, "lead_in": False, **options},
+    ) as (harness, _):
+        await send_audio(harness, turn_audio())
+        req_id = harness.port.submissions[0].context.request_id
+        emit_reply(harness, req_id, "alpha beta gamma delta", samples=48000, amp=0.3, finished=False)
+        await harness.settle()
+        resp_id = harness.runner.session.active_response_id
+        assert resp_id is not None
+        await harness.run(AckPlayback(response_id=resp_id, played_ms=500, committed_ms=500))
+
+        await harness.run(BargeIn())
+        assert [m.get("role") for m in harness.runner.session.history] == history_roles
+        assert harness.runner.model_state.audio_buffer.pending_byte_count == buffer_frames * FRAME_SAMPLES * 4
