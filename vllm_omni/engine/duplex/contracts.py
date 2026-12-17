@@ -47,6 +47,8 @@ class DuplexAppendPlan:
     prompt: dict[str, object]
     input_capacity: DuplexInputCapacity | None = None
     sampling_params: object | None = None
+    #: Plugin actions (``DuplexModelPlugin.on_plugin_request_output``) run once the append is submitted.
+    plugin_actions: Mapping[str, object] | None = None
 
 
 @dataclass(frozen=True)

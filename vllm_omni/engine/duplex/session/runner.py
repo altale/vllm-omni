@@ -139,6 +139,7 @@ from vllm_omni.engine.duplex.session.input_clock import (
 from vllm_omni.engine.duplex.session.lease import DuplexLeaseActivity
 from vllm_omni.engine.duplex.session.memory_runtime import SessionMemoryRuntime
 from vllm_omni.engine.duplex.session.model_channel import ModelChannel
+from vllm_omni.engine.duplex.session.plugin_requests import PluginRequestRuntime
 from vllm_omni.engine.duplex.session.tool_calls import (
     LoopTimerScheduler,
     ToolCallAbandonment,
@@ -374,6 +375,7 @@ class DuplexSessionRunner:
         )
         self.out = SessionEmitter(self.ctx, promote_deferred_overlap=self._promote_deferred_overlap_later)
         self.memory = SessionMemoryRuntime(self.ctx, post=self._post_memory_event, wake=self._wake_memory)
+        self.plugin_requests = PluginRequestRuntime(self.ctx, post=self._post_memory_event)
         calibration = plugin.history_calibrator(manager.runtime_config) if session.capabilities.emits_audio else None
         if calibration is not None:
             self.ctx.history_calibration = HistoryCalibration(
@@ -392,6 +394,7 @@ class DuplexSessionRunner:
             silence_continuation_enabled=self._silence_continuation_enabled,
             abort_request=self._abort_request_background,
             rearm_playback_deferred_silence=self._maybe_rearm_playback_deferred_silence,
+            apply_plugin_actions=self._apply_plugin_actions,
         )
         self.control = SessionControl(
             self.ctx,
@@ -532,6 +535,8 @@ class DuplexSessionRunner:
         if perf is not None and context.perf_chunks:
             # Marked here, not on the mailbox: forwarded outputs never reach it.
             perf.mark_handled(context.perf_chunks)
+        if self.plugin_requests.on_output(request_id, stage_id, output, finished=context.segment_finished):
+            return True
         if self.memory.on_output(request_id, output, finished=context.segment_finished):
             return True
         if self.model.is_input_transcription(request_id):
@@ -912,6 +917,8 @@ class DuplexSessionRunner:
         ``session.expired``. Emitting here keeps the order
         ``error`` -> failed ``response.done`` -> ``session.expired``.
         """
+        if self.plugin_requests.on_error(request_id, exc):
+            return
         if self.memory.on_error(request_id, exc):
             return
         session = self.session
@@ -1253,6 +1260,35 @@ class DuplexSessionRunner:
             self._on_input_clock_expire()
             return
         if self.memory.handle_event(item.kind, item.payload):
+            return
+        if item.kind == "plugin_request_output":
+            request_id = str(item.payload["request_id"])
+            error = item.payload.get("error")
+            # A failed request may already be cleaned up by the orchestrator; its tag travels along.
+            tag = item.payload.get("tag") if error is not None else self.plugin_requests.tag_of(request_id)
+            if not isinstance(tag, str) or self.run.closing or self.session.state != DuplexSessionState.OPEN:
+                return
+            finished = item.payload["finished"] is True
+            if finished:
+                await self.plugin_requests.release(request_id, abort=error is not None)
+            await self._apply_plugin_actions(
+                self.plugin.on_plugin_request_output(
+                    self.model_state,
+                    tag=tag,
+                    output=item.payload.get("output"),
+                    finished=finished,
+                    error=error if isinstance(error, BaseException) else None,
+                )
+            )
+            return
+        if item.kind == "plugin_wake":
+            tag = str(item.payload["tag"])
+            if (
+                self.plugin_requests.take_wake(tag, item.payload["seq"])
+                and not self.run.closing
+                and self.session.state == DuplexSessionState.OPEN
+            ):
+                await self._apply_plugin_actions(self.plugin.on_plugin_wake(self.model_state, tag=tag))
             return
         if item.kind == "input_processed":
             if (
@@ -1907,6 +1943,7 @@ class DuplexSessionRunner:
         self.run.close_reason = self.run.close_reason or reason
         self.session.mark_closing()
         self.memory.close()
+        self.plugin_requests.close()
         # Every terminal path funnels through here: the control-RPC close, the
         # lease expiry, a runtime close raised by the model channel, and the
         # output-backpressure close. Releasing the call ledger here (rather than
@@ -1921,6 +1958,64 @@ class DuplexSessionRunner:
         self.tool_calls.close()
         self._finalized_tool_calls.clear()
         self._applied_tool_call_settlements.clear()
+
+    async def _apply_plugin_actions(self, actions: object) -> None:
+        """Run the plugin actions a model's turn policy returned (see ``on_plugin_request_output``)."""
+        if not isinstance(actions, Mapping) or self.run.closing or self.session.state != DuplexSessionState.OPEN:
+            return
+        for tag in actions.get("cancel_wakes") or ():
+            self.plugin_requests.cancel_wake(str(tag))
+        for tag in actions.get("release_requests") or ():
+            await self.plugin_requests.release_tag(str(tag))
+        rollback = actions.get("rollback_turn")
+        if isinstance(rollback, Mapping):
+            await self._rollback_turn(rollback)
+        for promoted in actions.get("promoted_model_events") or ():
+            if isinstance(promoted, dict):
+                close_reason, _ = await self.model._send_one_model_output_event(
+                    promoted, expected_epoch=self.session.epoch
+                )
+                if close_reason is not None:
+                    await self._close_from_runtime(close_reason)
+                    return
+        for request in actions.get("submit_requests") or ():
+            try:
+                await self.plugin_requests.submit(request)
+            except Exception as exc:
+                logger.warning("Duplex plugin request submission failed: %s", type(exc).__name__)
+                await self._apply_plugin_actions(
+                    self.plugin.on_plugin_request_output(
+                        self.model_state, tag=request.tag, output=None, finished=True, error=exc
+                    )
+                )
+        fail = actions.get("fail_response")
+        if isinstance(fail, str) and self.session.active_request_id is not None:
+            self.on_stage_failure(0, RuntimeError(fail), request_id=self.session.active_request_id)
+        wakes = actions.get("wake_after_s")
+        if isinstance(wakes, Mapping):
+            for tag, delay_s in wakes.items():
+                self.plugin_requests.wake_after(str(tag), float(delay_s))
+
+    async def _rollback_turn(self, rollback: Mapping[str, object]) -> None:
+        """Take a turn back as the client could: cancel its response, delete its items, keep its audio."""
+        if self.session.active_response_id is not None:
+            await self._on_command(CancelResponse())
+        item_ids = rollback.get("item_ids")
+        for item_id in item_ids if isinstance(item_ids, list | tuple) else ():
+            if str(item_id) in self.session.history_item_ids:
+                await self._on_command(DeleteItem(item_id=str(item_id)))
+        pcm = rollback.get("pcm")
+        if isinstance(pcm, bytes | bytearray) and pcm:
+            restore = getattr(self.model_state.audio_buffer, "prepend", None)
+            if not callable(restore):
+                raise TypeError("rollback_turn pcm needs an input buffer with prepend()")
+            added = int(restore(bytes(pcm)))
+            if added > 0:
+                self.session.reserve_input_bytes(added, limit=sys.maxsize)
+            elif added < 0:
+                self.session.release_input_bytes(-added)
+            self.model_state.input_since_commit = True
+            self.model_state.speech_since_commit = True
 
     def _post_memory_event(self, kind: str, payload: dict[str, object]) -> None:
         self._mailbox.put_nowait(_Internal(kind, payload))
@@ -2259,31 +2354,36 @@ class DuplexSessionRunner:
         # Decoupled control-plane sidecar (e.g. Fish ATD): feed live reverse
         # assistant_playing feedback and annotate turn_controller_event before
         # overlap_policy.decide() runs.
-        step_cp = getattr(self.plugin, "step_control_plane_audio", None)
-        if not video_only and callable(step_cp):
-            cp_playing = helpers.response_in_progress(self.session, self.tasks)
-            cp_event = await step_cp(
+        plugin_overlap: Mapping[str, object] | None = None
+        after_barge_in: object = None
+        if not video_only:
+            cp_event = await self.plugin.step_control_plane_audio(
                 self.model_state,
                 self.stage_port,
                 event,
-                assistant_playing=cp_playing,
+                assistant_playing=helpers.response_in_progress(self.session, self.tasks),
                 session=self.session,
             )
             if isinstance(cp_event, Mapping):
                 event = {**event, **cp_event}
+                if cp_event.get("commit_turn") is True and vad_result is None:
+                    # The model's turn policy ended the user turn: commit after
+                    # this audio, through the server-VAD commit path.
+                    vad_result = TurnDetectionResult(
+                        is_speech=True, speech_active=False, should_commit=True, backend="model_turn_policy"
+                    )
                 if "turn_controller_event" in cp_event:
                     payload["turn_controller_event"] = cp_event["turn_controller_event"]
                 cp_payload = cp_event.get("control_plane_payload")
                 if isinstance(cp_payload, Mapping):
                     payload.update(cp_payload)
-                promoted_events = cp_event.get("promoted_model_events")
-                if isinstance(promoted_events, list) and promoted_events:
-                    for promoted_ev in promoted_events:
-                        if isinstance(promoted_ev, dict):
-                            await self.model._send_one_model_output_event(
-                                promoted_ev,
-                                expected_epoch=self.session.epoch,
-                            )
+                decision_override = cp_event.get("overlap_decision")
+                if isinstance(decision_override, Mapping):
+                    plugin_overlap = decision_override
+                after_barge_in = cp_event.get("after_barge_in")
+                await self._apply_plugin_actions(cp_event)
+                if self.run.closing or session.state != DuplexSessionState.OPEN:
+                    return
         auto_responds = self._session_auto_responds()
         defer_append = False
         buffer_overlap_audio = True
@@ -2304,7 +2404,11 @@ class DuplexSessionRunner:
             )
         )
         if overlap_active:
-            decision = overlap_policy.decide(self.session, event, payload, auto_responds=auto_responds)
+            decision = (
+                dict(plugin_overlap)
+                if plugin_overlap is not None
+                else overlap_policy.decide(self.session, event, payload, auto_responds=auto_responds)
+            )
             self._emit_events([helpers.overlap_decision_event(self.session, decision)])
             action = decision.get("action")
             if action == "drop":
@@ -2329,6 +2433,7 @@ class DuplexSessionRunner:
             else:
                 if not await self._barge_in_for_overlap(event, decision):
                     return
+                await self._apply_plugin_actions(after_barge_in)
                 buffer_overlap_audio = True
                 defer_append = False
         elif not auto_responds and not overlap_policy.input_looks_like_speech(self.session, event, payload):

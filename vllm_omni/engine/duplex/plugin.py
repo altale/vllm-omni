@@ -36,6 +36,7 @@ from vllm_omni.engine.duplex.contracts import (
     DuplexFence,
     DuplexOutputContext,
     DuplexOutputDecision,
+    DuplexStagePort,
     ToolCallAbandonReason,
     abandoned_tool_call_notice,
 )
@@ -520,6 +521,23 @@ class DuplexAuxiliaryPolicy:
     allow_during_response: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class DuplexPluginRequest:
+    """A private request a plugin's turn policy submits (``DuplexModelPlugin.step_control_plane_audio``).
+
+    It enters at ``stage_id`` and ends at ``final_stage_id`` (default: the same
+    stage). ``sampling_params`` replaces the session's parameters for the entry
+    stage; ``None`` keeps them. Outputs never reach the data plane: they return
+    to ``on_plugin_request_output`` under ``tag``.
+    """
+
+    tag: str
+    stage_id: int
+    prompt: dict[str, object]
+    sampling_params: object | None = None
+    final_stage_id: int | None = None
+
+
 @dataclass(frozen=True)
 class DuplexAuxiliaryRequest:
     """One private, non-resumable request ending at its selected stage.
@@ -747,6 +765,59 @@ class DuplexModelPlugin(ABC):
         state: DuplexModelSessionState,
     ) -> DuplexAuxiliaryRequest | None:
         """Plan bounded background work from committed text; default opt-out."""
+        return None
+
+    async def step_control_plane_audio(
+        self,
+        state: DuplexModelSessionState,
+        stage_port: DuplexStagePort,
+        event: dict[str, object],
+        *,
+        assistant_playing: bool,
+        session: object,
+    ) -> Mapping[str, object] | None:
+        """Run the model's own turn policy on one appended audio segment, before overlap handling.
+
+        Called on the session loop for every audio append, with whether a reply
+        is generating or playing. The result may carry, all optional:
+
+        - ``turn_controller_event``, ``onset_lookback_ms``: a control-plane
+          event for the turn-controller overlap policy.
+        - ``overlap_decision``: an overlap decision (as ``overlap_policy.decide``
+          returns) that replaces the session's policy for this append.
+        - ``after_barge_in``: plugin actions run once that decision's barge-in
+          has interrupted the reply.
+        - ``commit_turn``: commit the input buffer after this append and
+          request a response, as a server-VAD turn end does.
+        - ``control_plane_payload``: keys merged into the append payload.
+        - Plugin actions (see ``on_plugin_request_output``).
+        """
+        return None
+
+    def on_plugin_request_output(
+        self,
+        state: DuplexModelSessionState,
+        *,
+        tag: str,
+        output: object | None,
+        finished: bool,
+        error: BaseException | None = None,
+    ) -> Mapping[str, object] | None:
+        """React to an output (or the failure) of a ``DuplexPluginRequest``, on the session loop.
+
+        Plugin actions, all optional: ``submit_requests`` (``DuplexPluginRequest``
+        list), ``release_requests`` (tags to abort), ``promoted_model_events``
+        (model output events emitted under the active response),
+        ``rollback_turn`` (``item_ids`` to delete after cancelling the active
+        response, and raw ``pcm`` to restore at the front of the input buffer),
+        ``wake_after_s`` (tag to delay, for ``on_plugin_wake``) and
+        ``cancel_wakes`` (tags). The data plane can return the same actions as
+        a projected event's ``plugin_actions``.
+        """
+        return None
+
+    def on_plugin_wake(self, state: DuplexModelSessionState, *, tag: str) -> Mapping[str, object] | None:
+        """A ``wake_after_s`` timer fired; return plugin actions."""
         return None
 
     def on_history_item_deleted(self, *, state: DuplexModelSessionState, item_id: str) -> int:

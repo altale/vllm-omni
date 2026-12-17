@@ -265,6 +265,7 @@ class ModelChannel:
         silence_continuation_enabled: Callable[[], bool] = lambda: False,
         abort_request: Callable[..., Awaitable[None]],
         rearm_playback_deferred_silence: Callable[[], None] = lambda: None,
+        apply_plugin_actions: Callable[[object], Awaitable[None]] | None = None,
     ) -> None:
         self._ctx = ctx
         self._out = out
@@ -280,6 +281,7 @@ class ModelChannel:
         self._pending_tts: deque[_PendingTTSSegment] = deque()
         self._playback_boundaries: deque[_PlaybackBoundary] = deque()
         self._reported_compacted_seq = 0
+        self._apply_plugin_actions = apply_plugin_actions
         self._ledger_epoch: int | None = None
         self._input_transcriptions: dict[str, CommittedInputContinuation] = {}
         self._deferred_text_listen: tuple[int, dict[str, object]] | None = None
@@ -818,6 +820,8 @@ class ModelChannel:
                 raise
             session.touch_lease(DuplexLeaseActivity.APPEND)
             session.bind_request(request_id)
+            if append_plan.plugin_actions is not None and self._apply_plugin_actions is not None:
+                await self._apply_plugin_actions(append_plan.plugin_actions)
             # Consuming a Stage0 bind closes the concurrent-turn gate even when
             # this turn used a fresh ephemeral id (not the reuse branch above).
             if stage_id == 0:
@@ -1280,6 +1284,12 @@ class ModelChannel:
         if isinstance(context, DuplexDataPlaneContext) and model_turn_id is not None:
             context = replace(context, model_turn_id=model_turn_id)
         for model_result in self._ctx.plugin.data_plane.project(result, context=context):
+            plugin_actions = model_result.get("plugin_actions")
+            if plugin_actions is not None:
+                # The model's turn policy reacts to its own output (e.g. a finished thought).
+                if self._apply_plugin_actions is not None:
+                    await self._apply_plugin_actions(plugin_actions)
+                continue
             # Consume the projector even when discarding output: cumulative
             # token/audio cursors must not replay the cancelled reply later.
             run = self._ctx.run

@@ -2091,6 +2091,68 @@ newer turn.
 See [supported models and deployments](../serving/full_duplex_api.md#enable-full-duplex)
 for the current plugin integrations and deployment configurations.
 
+## Plugin turn control
+
+A plugin can decide turns from the caller's audio and run extra stage
+requests for a turn without owning any session state. The runner applies
+every decision through its own commands, so history, the input buffer,
+responses, playback accounting and request resources stay with the runner.
+Plugins that keep the default hooks see no change.
+
+### Control-plane audio
+
+`DuplexModelPlugin.step_control_plane_audio` runs for each audio append
+before the overlap decision. It receives whether assistant audio is still
+playing and returns a mapping, or `None`:
+
+| Key | Effect |
+| --- | --- |
+| `commit_turn` | Commit the buffered input as a turn, as the framework detector would |
+| `turn_controller_event`, `onset_lookback_ms` | Feed `overlap_policy` the controller's `TAKEN` or `BACKCHANNEL` |
+| `overlap_decision` | Replace the overlap policy's decision for this append |
+| `after_barge_in` | Plugin actions to run after a barge-in this append causes |
+| `control_plane_payload` | Extra fields for the append's turn event |
+
+The same mapping may carry plugin actions, which run at once.
+
+### Plugin requests
+
+A plugin request is a stage request the runner reserves, submits and releases
+for the plugin, outside the session's active request. `DuplexPluginRequest`
+names a tag, the entry stage, the prompt, optional sampling parameters and
+the final stage. `engine/duplex/session/plugin_requests.py` reserves the
+request in `request_resources` before the submit yields and releases it when
+it finishes, when the plugin releases its tag, or when its epoch is retired.
+A barge-in or cancellation therefore aborts plugin requests with the turn.
+The request id carries the `plugin-` role, so other session paths never treat
+it as the active request.
+
+Outputs and failures reach `on_plugin_request_output` on the runner mailbox,
+in order with the session's other work. `on_plugin_wake` delivers a timer the
+plugin set with `wake_after_s`. Both return plugin actions.
+
+### Plugin actions
+
+`DuplexAppendPlan.plugin_actions` runs once the turn's own request is
+submitted, and a data plane may return `plugin_actions` from a projection.
+The runner applies the keys in this order:
+
+| Key | Effect |
+| --- | --- |
+| `cancel_wakes` | Cancel the plugin's timers with these tags |
+| `release_requests` | Abort and release the plugin requests with these tags |
+| `rollback_turn` | Cancel the active response, delete `item_ids` with `DeleteItem`, then put `pcm` back at the front of the input buffer |
+| `promoted_model_events` | Emit model events as the active response's own |
+| `submit_requests` | Submit `DuplexPluginRequest`s. A failed submit reaches `on_plugin_request_output` as an error |
+| `fail_response` | Fail the active response with this message |
+| `wake_after_s` | Set timers, by tag |
+
+A rollback uses the same commands a client could send, so it emits the same
+events and keeps the same history invariants.
+
+See the [duplex-v0 design](fullduplex-duplex-v0.md) for a plugin that uses
+these hooks.
+
 ## Heard-text history calibration
 
 With `ack_only`, the client reports how much output audio it played. Some
@@ -2222,6 +2284,7 @@ cancels its tasks and releases its recordings.
   `tests/entrypoints/duplex/test_startup_warmup.py`,
   `tests/clients/**`, `tests/engine/test_duplex_import_boundary.py`,
   `tests/model_executor/models/minicpmo_4_5/duplex/**`,
+  `tests/model_executor/models/duplex_v0/**` (plugin turn control),
   `tests/worker/test_native_duplex_hooks.py`.
 - Calibration CPU suites: `tests/engine/duplex/test_history_calibration.py`
   covers cache eviction, live-suffix rejection and deferred retirement.
