@@ -677,3 +677,125 @@ async def test_client_barge_in_applies_the_interruption_policy(
         await harness.run(BargeIn())
         assert [m.get("role") for m in harness.runner.session.history] == history_roles
         assert harness.runner.model_state.audio_buffer.pending_byte_count == buffer_frames * FRAME_SAMPLES * 4
+
+
+# --------------------------------------------------------------------------- #
+# Deleting input a held reply heard withdraws the reply                       #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_deleting_input_under_a_held_reply_withdraws_it() -> None:
+    async with duplex_v0_session(actions=[TurnAction.WAIT] * 40, custom_options=_JUDGE) as (harness, _):
+        await send_audio(harness, voiced(2, 0.2))
+        await harness.run(Commit())
+        _history, item_ids = harness.runner.session.history_for_prompt()
+        await send_audio(harness, np.concatenate([silent(6), turn_audio(3, 3)]))
+        orch = harness.runner.turn_orchestrator
+        assert orch is not None and orch.is_held
+        main, judge = harness.port.submissions[-2], harness.port.submissions[-1]
+        assert len(_prompt_audio(main)) == 2 * FRAME_SAMPLES + 6 * FRAME_SAMPLES
+
+        await harness.run(DeleteItem(item_id=str(item_ids[0])))
+        assert not orch.is_held
+        assert was_aborted(harness, main.context.request_id)
+        drain_events(harness)
+        finish_stage0(harness, judge.context.request_id, "yes")
+        await harness.settle()
+        assert "response.created" not in _types(drain_events(harness))
+        assert harness.runner.session.history == ()
+
+
+# --------------------------------------------------------------------------- #
+# A client barge_in measures playback before turn detection resets            #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_client_barge_in_counts_audio_played_without_acks() -> None:
+    async with duplex_v0_session(
+        actions=[*START_ACTIONS, *([TurnAction.WAIT] * 60)],
+        custom_options={"endpointing": "controller", "think_first": False, "lead_in": False, "false_start_ms": 2000},
+    ) as (harness, _):
+        await send_audio(harness, turn_audio())
+        req_id = harness.port.submissions[0].context.request_id
+        emit_reply(harness, req_id, "alpha beta gamma delta", samples=96000, amp=0.3, finished=False)
+        await harness.settle()
+        orch = harness.runner.turn_orchestrator
+        assert orch is not None
+        for _ in range(40):  # 3.2 s of caller silence while the reply plays, no playback ACK
+            await send_audio(harness, silent(1))
+        assert orch._assistant_played_ms >= 2000  # type: ignore[attr-defined]
+
+        await harness.run(BargeIn())
+        # Not a false start: question and answer are forgotten and nothing returns to the buffer.
+        assert harness.runner.session.history == ()
+        assert harness.runner.model_state.audio_buffer.pending_byte_count == 0
+
+
+# --------------------------------------------------------------------------- #
+# Rolling back a reply forgets every user item it answered                    #
+# --------------------------------------------------------------------------- #
+
+
+async def _answer_two_commits(harness: Any, *, speculative: bool) -> None:
+    await send_audio(harness, voiced(2, 0.2))
+    await harness.run(Commit())
+    if speculative:
+        await send_audio(harness, np.concatenate([silent(6), turn_audio(3, 3)]))
+        main, judge = harness.port.submissions[-2], harness.port.submissions[-1]
+        emit_reply(harness, main.context.request_id, "alpha beta", samples=48000, amp=0.3, finished=False)
+        finish_stage0(harness, judge.context.request_id, "yes")
+        await harness.settle()
+    else:
+        await send_audio(harness, voiced(3, 0.3))
+        await harness.run(Commit())
+        await harness.run(CreateResponse())
+        main = harness.port.submissions[-1]
+        emit_reply(harness, main.context.request_id, "alpha beta", samples=48000, amp=0.3, finished=False)
+        await harness.settle()
+    resp_id = harness.runner.session.active_response_id
+    assert resp_id is not None
+    await harness.run(AckPlayback(response_id=resp_id, played_ms=500, committed_ms=500))
+    assert [m.get("role") for m in harness.runner.session.history].count("user") == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("speculative", [False, True])
+@pytest.mark.parametrize("false_start_ms", [2000, 80])
+async def test_rollback_forgets_every_answered_user_item(speculative: bool, false_start_ms: int) -> None:
+    options = {**_JUDGE} if speculative else {"endpointing": "manual", "think_first": False, "lead_in": False}
+    async with duplex_v0_session(
+        actions=[TurnAction.WAIT] * 40, custom_options={**options, "false_start_ms": false_start_ms}
+    ) as (harness, _):
+        await _answer_two_commits(harness, speculative=speculative)
+        await harness.run(BargeIn())
+        assert harness.runner.session.history == ()
+        restored = harness.runner.model_state.audio_buffer.pending_byte_count
+        if false_start_ms == 2000:
+            # The whole question returns once: A, then B (and its trailing silence when held).
+            expected = 2 + (6 if speculative else 3)
+            assert restored == expected * FRAME_SAMPLES * 4
+            assert _buffer_frame_peaks(harness)[:2] == [0.2, 0.2]
+        else:
+            assert restored == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("speculative", [False, True])
+async def test_false_start_does_not_restore_deleted_answered_input(speculative: bool) -> None:
+    options = {**_JUDGE} if speculative else {"endpointing": "manual", "think_first": False, "lead_in": False}
+    async with duplex_v0_session(
+        actions=[TurnAction.WAIT] * 40, custom_options={**options, "false_start_ms": 2000}
+    ) as (harness, _):
+        await _answer_two_commits(harness, speculative=speculative)
+        history, item_ids = harness.runner.session.history_for_prompt()
+        first_user = next(i for m, i in zip(history, item_ids) if m.get("role") == "user")
+        await harness.run(DeleteItem(item_id=str(first_user)))
+
+        await harness.run(BargeIn())
+        assert harness.runner.session.history == ()
+        # Only B returns: the deleted A is never replayed.
+        peaks = _buffer_frame_peaks(harness)
+        assert 0.2 not in peaks
+        assert len(peaks) == (6 if speculative else 3)

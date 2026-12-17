@@ -413,7 +413,9 @@ class DuplexSessionRunner:
             state=self.model_state,
         )
         #: ``(response_id, user_item_id, audio_payload)`` scoped to the response it opened.
-        self._last_committed_user_turn: tuple[str | None, str | None, dict[str, object] | None] = (None, None, None)
+        # The response a false start can roll back, and the committed audio it
+        # answered with per-item provenance (``committed_audio_segments``).
+        self._last_committed_user_turn: tuple[str | None, dict[str, object] | None] = (None, None)
         self._resident_stage0_segments = 0
         self._resident_tts_drained_at_turn: int | None = 0
         #: Unit tracking of an input-clocked session (``extra_body.clock == "input"``,
@@ -1055,7 +1057,7 @@ class DuplexSessionRunner:
         self.model_state.clear_committed_audio()
         await self.tasks.cancel_append_tasks()
         self.model.cancel_data_plane_stream()
-        self._last_committed_user_turn = (None, None, None)
+        self._last_committed_user_turn = (None, None)
         if self.turn_orchestrator is not None:
             await self.turn_orchestrator.cancel_all(abort=True)
             self.turn_orchestrator.on_reply_cleared()
@@ -1098,7 +1100,7 @@ class DuplexSessionRunner:
                 self.run.closed_deferred = True
         await self.tasks.cancel_append_tasks()
         self.model.cancel_data_plane_stream()
-        self._last_committed_user_turn = (None, None, None)
+        self._last_committed_user_turn = (None, None)
         if self.turn_orchestrator is not None:
             await self.turn_orchestrator.cancel_all(abort=True)
             self.turn_orchestrator.on_reply_cleared()
@@ -1120,7 +1122,7 @@ class DuplexSessionRunner:
         self.run.closed_emitted = True
         await self.tasks.cancel_append_tasks()
         self.model.cancel_data_plane_stream()
-        self._last_committed_user_turn = (None, None, None)
+        self._last_committed_user_turn = (None, None)
         if self.turn_orchestrator is not None:
             await self.turn_orchestrator.cancel_all(abort=True)
             self.turn_orchestrator.on_reply_cleared()
@@ -1433,7 +1435,7 @@ class DuplexSessionRunner:
             self.model.prune_submitted_unit_ledger()
             self._maybe_rearm_playback_deferred_silence()
             if self.session.active_response_id is None and not helpers.assistant_playback_active(self.session):
-                self._last_committed_user_turn = (None, None, None)
+                self._last_committed_user_turn = (None, None)
                 if self.turn_orchestrator is not None:
                     self.turn_orchestrator.on_playback_settled()
         elif event_type in _CANCEL_EVENTS:
@@ -1573,7 +1575,7 @@ class DuplexSessionRunner:
             self.model.prune_submitted_unit_ledger()
             self._maybe_rearm_playback_deferred_silence()
             if self.session.active_response_id is None and not helpers.assistant_playback_active(self.session):
-                self._last_committed_user_turn = (None, None, None)
+                self._last_committed_user_turn = (None, None)
                 if self.turn_orchestrator is not None:
                     self.turn_orchestrator.on_playback_settled()
             # A camera commit can arrive after response.done while its audio
@@ -1615,6 +1617,10 @@ class DuplexSessionRunner:
                     session.release_input_bytes(
                         self.plugin.on_history_item_deleted(state=self.model_state, item_id=command.item_id)
                     )
+                    if self.turn_orchestrator is not None and self.turn_orchestrator.is_held:
+                        # The held reply was prompted with the deleted input: withdraw it.
+                        # The caller's speech stays in the buffer for the next turn.
+                        await self.turn_orchestrator.withdraw_held("input_deleted")
         elif isinstance(command, TruncateItem):
             if not self.control.check_audio_truncate_support(event_id=command.event_id):
                 return
@@ -1999,7 +2005,7 @@ class DuplexSessionRunner:
     def _on_response_ended(self) -> None:
         playback_active = helpers.assistant_playback_active(self.session)
         if not playback_active:
-            self._last_committed_user_turn = (None, None, None)
+            self._last_committed_user_turn = (None, None)
         if self.turn_orchestrator is not None:
             self.turn_orchestrator.on_response_ended(playback_active=playback_active)
 
@@ -2041,7 +2047,9 @@ class DuplexSessionRunner:
         # (a voiced continuation withdraws the hold instead of releasing), matching upstream.
         model_state.audio_buffer.clear()
         session.release_buffered_input_bytes()
-        if model_state.mergeable_committed_audio() is not None:
+        merged_commit = model_state.mergeable_committed_audio()
+        prior_segments = helpers.audio_source_segments(merged_commit) if merged_commit is not None else []
+        if merged_commit is not None:
             # snapshot_audio merged the retained commit into this turn.
             session.release_input_bytes(model_state.clear_committed_audio())
         model_state.input_since_commit = False
@@ -2057,7 +2065,20 @@ class DuplexSessionRunner:
         self._emit_events(resolved.events)
         assert resolved.payload is not None
         realtime_item_id = str(resolved.payload["realtime_item_id"])
+        # The snapshot is the merged commit, then the held speech: record both
+        # spans so a rollback forgets and restores each item separately.
         stamped_payload = {**snapshot_payload, "realtime_item_id": realtime_item_id}
+        stamped_payload.pop("committed_audio_segments", None)
+        segments: list[dict[str, object]] = []
+        if prior_segments is not None:
+            prior_bytes = sum(int(seg["byte_count"]) for seg in prior_segments)  # type: ignore[call-overload]
+            held_bytes = helpers.audio_payload_size_bytes(snapshot_payload) - prior_bytes
+            segments = [*prior_segments, {"item_id": realtime_item_id, "byte_count": held_bytes}]
+            segments = [seg for seg in segments if int(seg["byte_count"]) > 0]  # type: ignore[call-overload]
+        if segments:
+            stamped_payload["committed_audio_segments"] = segments
+        else:
+            stamped_payload.pop("realtime_item_id")  # no provenance: a rollback restores nothing
         committed = helpers.commit_audio_input(session, realtime_item_id=realtime_item_id, transcript=None)
         self.emit(
             helpers.audio_committed_payload(
@@ -2065,7 +2086,7 @@ class DuplexSessionRunner:
             )
         )
         response_id = self._open_active_response_for_orchestrator(request_id)
-        self._last_committed_user_turn = (response_id, realtime_item_id, stamped_payload)
+        self._last_committed_user_turn = (response_id, stamped_payload)
         user_content = committed.message.get("content") if isinstance(committed.message, Mapping) else None
         return response_id, user_content
 
@@ -2075,7 +2096,7 @@ class DuplexSessionRunner:
         session = self.session
         if request_id is not None and request_id not in {session.active_request_id, self.run.stream_request_id}:
             return
-        self._last_committed_user_turn = (None, None, None)
+        self._last_committed_user_turn = (None, None)
         if session.state == DuplexSessionState.CLOSED:
             return
         self._emit_error(code, message)
@@ -2108,22 +2129,34 @@ class DuplexSessionRunner:
             self.turn_orchestrator.on_reply_cleared()
 
     def _rollback_user_turn_for_response(self, response_id: str | None) -> bytes:
-        recorded_resp, last_item_id, last_payload = self._last_committed_user_turn
+        """Forget every user item ``response_id`` answered, and its answer; return the PCM of those still present.
+
+        An item the client already deleted contributes no audio.
+        """
+        recorded_resp, payload = self._last_committed_user_turn
         if not isinstance(response_id, str) or not response_id or recorded_resp != response_id:
             return b""
-        self._last_committed_user_turn = (None, None, None)
-        if isinstance(last_item_id, str) and last_item_id:
-            self.session.delete_history_item(last_item_id)
+        self._last_committed_user_turn = (None, None)
+        restored = bytearray()
+        segments = helpers.audio_source_segments(payload) if payload is not None else None
+        if payload is not None and segments is not None:
+            try:
+                raw = base64.b64decode(str(payload.get("audio") or ""), validate=True)
+            except ValueError:  # binascii.Error: the stored turn audio is not base64
+                raw = b""
+            offset = 0
+            for seg in segments:
+                item_id, size = str(seg["item_id"]), int(seg["byte_count"])  # type: ignore[call-overload]
+                if self.session.user_source_ids_for_items((item_id,)):
+                    restored.extend(raw[offset : offset + size])
+                    self.session.delete_history_item(item_id)
+                offset += size
+            if offset != len(raw):
+                restored.clear()  # spans do not describe this PCM: restore nothing
         # The whole turn goes: playback ACKs may already have stored the heard
         # answer, and suppressing the cancel's history commit does not undo that.
         self.session.delete_history_item(f"item_{response_id}")
-        audio = last_payload.get("audio") if isinstance(last_payload, Mapping) else None
-        if not isinstance(audio, str) or not audio:
-            return b""
-        try:
-            return base64.b64decode(audio, validate=True)
-        except ValueError:  # binascii.Error: the stored turn audio is not base64
-            return b""
+        return bytes(restored)
 
     def _restore_audio_bytes_to_buffer(self, raw_pcm: bytes) -> bool:
         if not raw_pcm:
@@ -3469,7 +3502,7 @@ class DuplexSessionRunner:
             model_state.speech_since_commit = False
             model_state.clear_committed_audio()
             self.control.reset_vad()
-            if self.turn_orchestrator is not None:
+            if self.turn_orchestrator is not None and event_type != "barge_in":
                 self.turn_orchestrator.reset_turn_detection()
             if self.out.projector is not None:
                 clear_input_buffer(self.out.projector)
@@ -3486,9 +3519,12 @@ class DuplexSessionRunner:
         )
         suppress_commit = False
         if model_barge_in:
+            assert self.turn_orchestrator is not None
+            # The policy reads playback the detector measured: decide before it resets.
             suppress_commit = await self._before_model_barge_in(interrupted_response_id, cancel_reason)
+            self.turn_orchestrator.reset_turn_detection()
         else:
-            self._last_committed_user_turn = (None, None, None)
+            self._last_committed_user_turn = (None, None)
             if self.turn_orchestrator is not None:
                 await self.turn_orchestrator.cancel_all(abort=True)
                 self.turn_orchestrator.on_reply_cleared()
@@ -3614,7 +3650,7 @@ class DuplexSessionRunner:
             self.turn_orchestrator.after_barge_in(
                 response_id=interrupted_response_id, reason=cancel_reason, prepend_barge_audio=None
             )
-            self._last_committed_user_turn = (None, None, None)
+            self._last_committed_user_turn = (None, None)
         self._settle_cancelled_units(cancel_reason)
         if not await self.model.signal_cancel_fence(cancelled_fence):
             return
@@ -4139,11 +4175,7 @@ class DuplexSessionRunner:
                 session.discard_response_options()
             elif outcome is CommittedTurnStart.STARTED:
                 if orch_response_id is not None:
-                    self._last_committed_user_turn = (
-                        orch_response_id,
-                        realtime_item_id if isinstance(realtime_item_id, str) else None,
-                        dict(flushed),
-                    )
+                    self._last_committed_user_turn = (orch_response_id, dict(flushed))
                 session.release_input_bytes(model_state.clear_committed_audio())
             else:
                 await self._start_append(
@@ -4155,11 +4187,7 @@ class DuplexSessionRunner:
                 )
                 active_resp_id = session.active_response_id
                 if isinstance(active_resp_id, str) and active_resp_id:
-                    self._last_committed_user_turn = (
-                        active_resp_id,
-                        realtime_item_id if isinstance(realtime_item_id, str) else None,
-                        dict(flushed),
-                    )
+                    self._last_committed_user_turn = (active_resp_id, dict(flushed))
                     if self.turn_orchestrator is not None:
                         self.turn_orchestrator.on_response_started(active_resp_id)
         else:
@@ -4232,12 +4260,7 @@ class DuplexSessionRunner:
                     return
                 if outcome is CommittedTurnStart.STARTED:
                     if orch_response_id is not None:
-                        item_id = committed_payload.get("realtime_item_id")
-                        self._last_committed_user_turn = (
-                            orch_response_id,
-                            item_id if isinstance(item_id, str) else None,
-                            dict(committed_payload),
-                        )
+                        self._last_committed_user_turn = (orch_response_id, dict(committed_payload))
                     session.release_input_bytes(model_state.clear_committed_audio())
                     return
             await self._start_append(
@@ -4250,12 +4273,7 @@ class DuplexSessionRunner:
             )
             active_resp_id = session.active_response_id
             if self.turn_orchestrator is not None and isinstance(active_resp_id, str) and active_resp_id:
-                item_id = committed_payload.get("realtime_item_id")
-                self._last_committed_user_turn = (
-                    active_resp_id,
-                    item_id if isinstance(item_id, str) else None,
-                    dict(committed_payload),
-                )
+                self._last_committed_user_turn = (active_resp_id, dict(committed_payload))
                 self.turn_orchestrator.on_response_started(active_resp_id)
             return
         if session.unanswered_user_items() and session.capabilities.supports_text_only_turn:

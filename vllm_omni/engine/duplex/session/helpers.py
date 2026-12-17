@@ -121,6 +121,24 @@ def audio_payload_size_bytes(payload: Mapping[str, object]) -> int:
     return base64_decoded_size(audio) or 0
 
 
+def audio_source_segments(payload: Mapping[str, object]) -> list[dict[str, object]] | None:
+    """Per-item byte spans of committed audio, in order; None without provenance."""
+    segments = payload.get("committed_audio_segments")
+    if isinstance(segments, list):
+        if segments and all(
+            isinstance(seg, dict)
+            and isinstance(seg.get("item_id"), str)
+            and type(seg.get("byte_count")) is int
+            and seg["byte_count"] > 0
+            for seg in segments
+        ):
+            return [dict(seg) for seg in segments]
+        return None
+    item_id = payload.get("realtime_item_id")
+    size = audio_payload_size_bytes(payload)
+    return [{"item_id": item_id, "byte_count": size}] if isinstance(item_id, str) and size > 0 else None
+
+
 def pcm_bytes_per_sample(fmt: object) -> int:
     """Bytes per mono sample of an engine-side PCM payload format."""
     if isinstance(fmt, str) and fmt.lower() in {"pcm16", "pcm_s16le", "s16le"}:
