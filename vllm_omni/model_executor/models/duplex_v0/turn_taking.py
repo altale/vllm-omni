@@ -15,7 +15,9 @@ reports one ``TurnControllerOutput`` per frame:
 - ``RESUMED``: the caller spoke again (160 ms, or a controller STOP) while the
   reply is held: withdraw it.
 - ``TAKEN``: a controller STOP while the reply plays (a barge-in).
-  ``metadata["onset"]`` holds the caller's frames before this one.
+  ``metadata["onset"]`` holds the onset audio the session dropped while the
+  reply played: the current append is still to be written, so none of it is
+  in there, whatever the client's chunk size.
 - ``BACKCHANNEL``: any other frame while the reply plays.
 - ``SPEAK`` / ``SILENT``: idle frames.
 """
@@ -140,6 +142,15 @@ class TurnTakingConfig:
     onset_gap_frames: int = 5  # 400 ms of quiet starts a new onset
 
 
+@dataclass
+class _OnsetFrame:
+    frame: np.ndarray
+    #: The part of ``frame`` the session dropped (backchannel audio while the
+    #: reply played): only that comes back on a barge-in. Audio of the append
+    #: being scored, and audio the session buffered, is already in its input.
+    dropped: np.ndarray
+
+
 class DuplexV0TurnTaking(TurnController):
     """Per-session frame scorer. ``step`` takes 16 kHz mono float32 PCM of any length."""
 
@@ -149,10 +160,12 @@ class DuplexV0TurnTaking(TurnController):
         self._backend = backend
         self._ctl_state = backend.new_session() if backend is not None else None
         self._pending = np.zeros(0, dtype=np.float32)
+        #: Whether the session dropped the append ``_pending`` came from.
+        self._pending_dropped = False
         self._turn_voiced = 0
         self._silence_frames = 0
         self._voiced_run = 0
-        self._onset: deque[np.ndarray] = deque(maxlen=max(1, config.onset_frames))
+        self._onset: deque[_OnsetFrame] = deque(maxlen=max(1, config.onset_frames))
 
     @property
     def silence_ms(self) -> int:
@@ -176,12 +189,13 @@ class DuplexV0TurnTaking(TurnController):
 
         ``forget``: the question itself is gone, so only that later speech counts.
         """
-        heard = sum(1 for f in self._onset if frame_is_voiced(f, self.config.vad_db))
+        heard = sum(1 for f in self._onset if frame_is_voiced(f.frame, self.config.vad_db))
         self._turn_voiced = heard if forget else self._turn_voiced + heard
         self._onset.clear()
 
     async def reset(self) -> None:
         self._pending = np.zeros(0, dtype=np.float32)
+        self._pending_dropped = False
         self._turn_voiced = 0
         self._silence_frames = 0
         self._voiced_run = 0
@@ -195,26 +209,51 @@ class DuplexV0TurnTaking(TurnController):
         ``held`` says whether a speculative reply is held, as the turn policy
         knows it. Within one call the held state follows the frames' own
         events: EAGER_END holds, RESUMED and a timeout TURN_END let go.
+
+        While the reply plays the session drops the append unless it barges in
+        (the turn policy answers ``continue_output``); a barge-in writes the
+        whole append. Only dropped audio comes back as onset.
         """
         samples = np.asarray(pcm, dtype=np.float32).reshape(-1)
-        combined = np.concatenate([self._pending, samples]) if self._pending.size else samples
+        # The first frame starts with the previous append's remainder.
+        head = self._pending.size
+        head_dropped = self._pending_dropped
+        combined = np.concatenate([self._pending, samples]) if head else samples
         frames = combined.size // FRAME_SAMPLES
         self._pending = combined[frames * FRAME_SAMPLES :].copy()
+        dropping = assistant_playing and not held
+        scored: list[tuple[int, _OnsetFrame]] = []
         outputs: list[TurnControllerOutput] = []
         for index in range(frames):
-            frame = combined[index * FRAME_SAMPLES : (index + 1) * FRAME_SAMPLES]
+            frame = combined[index * FRAME_SAMPLES : (index + 1) * FRAME_SAMPLES].copy()
             # A decision ends the reply for the frames after it in the same step.
-            out = await self._step_frame(frame, playing=assistant_playing and not held, held=held)
+            out = await self._step_frame(
+                frame,
+                playing=assistant_playing and not held,
+                held=held,
+                dropped_head=head if index == 0 and head_dropped else 0,
+            )
             if out.event is E.EAGER_END:
                 held = True
             elif out.event is E.RESUMED or (out.event is E.TURN_END and out.metadata.get("release")):
                 held = False
             if out.event in (E.TAKEN, E.RESUMED):
                 assistant_playing = False  # the decision ends the reply for the frames after it
+            if out.event is E.TAKEN:
+                dropping = False
+            elif self._onset and self._onset[-1].frame is frame:
+                scored.append((index, self._onset[-1]))
             outputs.append(out)
+        if dropping:
+            # No barge-in: the session drops this append, so its frames are onset now.
+            for index, entry in scored:
+                entry.dropped = entry.frame if index or head_dropped else entry.frame[head:]
+        self._pending_dropped = dropping
         return outputs
 
-    async def _step_frame(self, frame: np.ndarray, *, playing: bool, held: bool) -> TurnControllerOutput:
+    async def _step_frame(
+        self, frame: np.ndarray, *, playing: bool, held: bool, dropped_head: int = 0
+    ) -> TurnControllerOutput:
         cfg = self.config
         voiced = frame_is_voiced(frame, cfg.vad_db)
         new_onset = voiced and self._silence_frames >= cfg.onset_gap_frames
@@ -226,7 +265,7 @@ class DuplexV0TurnTaking(TurnController):
         else:
             if new_onset:
                 self._onset.clear()
-            self._onset.append(frame.copy())
+            self._onset.append(_OnsetFrame(frame, frame[:dropped_head]))
 
         own = self.aligner.pop_frame() if playing else np.zeros(FRAME_SAMPLES, np.float32)
         action = TurnAction.WAIT
@@ -251,11 +290,12 @@ class DuplexV0TurnTaking(TurnController):
             if self._ctl_state is None and self._voiced_run >= cfg.min_voiced_frames:
                 action = TurnAction.STOP  # judge mode without controller weights: 240 ms of speech stops
             if action == TurnAction.STOP:
-                onset = list(self._onset)[:-1]
+                onset = list(self._onset)
                 self._onset.clear()
-                self._turn_voiced = sum(1 for f in onset if frame_is_voiced(f, cfg.vad_db)) + int(voiced)
+                self._turn_voiced = sum(1 for f in onset[:-1] if frame_is_voiced(f.frame, cfg.vad_db)) + int(voiced)
+                dropped = [f.dropped for f in onset if f.dropped.size]
                 return TurnControllerOutput(
-                    E.TAKEN, metadata={"onset": np.concatenate(onset) if onset else np.zeros(0, np.float32)}
+                    E.TAKEN, metadata={"onset": np.concatenate(dropped) if dropped else np.zeros(0, np.float32)}
                 )
             return TurnControllerOutput(E.BACKCHANNEL)
 

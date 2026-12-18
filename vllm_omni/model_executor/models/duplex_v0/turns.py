@@ -19,12 +19,18 @@ epoch means its response was cancelled. A held turn also belongs to the user
 items it was planned with: a client edit that adds a user item or deletes its
 question withdraws it, so a reply to an older conversation is never released.
 
+A turn's prompt reads every unanswered user item, but it owns only the ones no
+earlier turn read: a question whose reply was cancelled stays in the history as
+context of the next turn and is never rolled back with it. The turn's audio is
+kept per owned item (``committed_audio_segments``), so a rollback restores the
+audio of the items that still exist and nothing of the ones the client deleted.
+
 - Speculative turn (``judge``): the turn commits at once, its output is held
   here, and the endpoint judge runs as a plugin request. ``yes``, a judge
   failure or timeout, or ``judge_timeout_ms`` of quiet releases the held
   output. Renewed speech or ``no`` rolls the turn back: the response is
-  cancelled, its input item deleted, and the question audio returns to the
-  front of the input buffer, where the caller's new words follow it.
+  cancelled, its owned items deleted, and their audio returns to the front of
+  the input buffer, where the caller's new words follow it.
 - Think-First: Phase 1 reasons without speaking and ends at Stage 0. A lead-in
   (a plugin request through Token2Wav) plays once the caller has been quiet
   ``lead_in_after_ms``. Phase 2 (a plugin request) answers with the thought;
@@ -33,7 +39,9 @@ question withdraws it, so a reply to an older conversation is never released.
 - Barge-in: a controller STOP while the reply plays interrupts it. Under
   ``false_start_ms`` of played audio the question and answer are removed and
   the question audio is restored before the onset; with ``keep_interrupted``
-  both stay; otherwise both are removed and only the onset is kept.
+  both stay; otherwise both are removed and only the onset is kept. The onset
+  is the speech the session dropped while the reply played; the interrupting
+  append itself is written as usual.
 """
 
 from __future__ import annotations
@@ -48,7 +56,13 @@ import pybase64 as base64
 from vllm.sampling_params import RequestOutputKind
 
 from vllm_omni.engine.duplex.history import unanswered_turn_start
-from vllm_omni.engine.duplex.plugin import DuplexDataPlaneContext, DuplexPluginRequest, DuplexPluginStep
+from vllm_omni.engine.duplex.plugin import (
+    DuplexDataPlaneContext,
+    DuplexPluginRequest,
+    DuplexPluginStep,
+    DuplexRollbackAudio,
+    DuplexRollbackTurn,
+)
 from vllm_omni.engine.duplex.turn_controller import TurnControllerEvent
 from vllm_omni.model_executor.models.duplex_v0.prompts import (
     STEP_AUDIO_SPEECH_STOP_TOKEN_IDS,
@@ -68,6 +82,8 @@ if TYPE_CHECKING:
 E = TurnControllerEvent
 Actions = dict[str, object]
 Steps = list[DuplexPluginStep]
+#: Committed audio of one user item (``None``: the payload did not say which).
+QuestionAudio = tuple[str | None, bytes]
 
 JUDGE, LEAD_IN, ANSWER = "judge", "leadin", "answer"
 #: Longest wait for a playing lead-in to finish before Phase 2 starts without it.
@@ -117,8 +133,12 @@ class Speculation:
 class Turn:
     request_id: str
     epoch: int
+    #: The unanswered user items the prompt reads.
     user_item_ids: tuple[str, ...]
-    question_pcm: bytes
+    #: The items this turn rolls back: those no earlier turn read.
+    owned_items: tuple[str, ...]
+    #: The audio committed for this turn, per owned item.
+    question: tuple[DuplexRollbackAudio, ...]
     context: TurnContext
     held: bool = False
     #: User items a held turn was planned with: any other one makes its reply stale.
@@ -147,6 +167,8 @@ class DuplexV0Turns:
         self.turn_taking = turn_taking
         self.turn: Turn | None = None
         self.speculation: Speculation | None = None
+        #: The unanswered user items the last turn read; a later turn does not own them.
+        self._read_items: frozenset[str] = frozenset()
 
     @property
     def holding(self) -> bool:
@@ -172,9 +194,8 @@ class DuplexV0Turns:
         steps = self._sync(epoch=epoch, user_item_ids=user_item_ids)
         result: Actions = {}
         overlap: Mapping[str, object] | None = None
-        outputs = await self.turn_taking.step(
-            pcm16k, assistant_playing=assistant_playing and not self.holding, held=self.holding
-        )
+        playing = assistant_playing and not self.holding
+        outputs = await self.turn_taking.step(pcm16k, assistant_playing=playing, held=self.holding)
         for out in outputs:
             if out.event is E.EAGER_END:
                 result["commit_turn"] = True
@@ -192,6 +213,8 @@ class DuplexV0Turns:
                 overlap = _BARGE_IN
             elif out.event is E.BACKCHANNEL and overlap is None:
                 overlap = _CONTINUE
+        if overlap is None and playing and self.turn_taking.detects_turns:
+            overlap = _CONTINUE  # no barge-in: the append is dropped, as the frame scorer assumes
         turn = self.turn
         if overlap is None and turn is not None and turn.held:
             overlap = _LISTEN  # the caller's words during a hold belong to the turn
@@ -234,7 +257,7 @@ class DuplexV0Turns:
         *,
         epoch: int,
         user_item_ids: tuple[str, ...],
-        question_pcm: bytes,
+        question: Sequence[QuestionAudio],
         context: TurnContext,
         think: bool,
     ) -> Steps:
@@ -246,14 +269,13 @@ class DuplexV0Turns:
             steps.append({"group": old.request_id, "end_group": True})
         spec = self.speculation
         outcome = self._claim_speculation(user_item_ids)
+        owned, audio = self._own(user_item_ids, question)
+        turn = Turn(request_id, epoch, user_item_ids, owned, audio, context, held=outcome == "held", think=think)
         if outcome == "withdrawn":
             # The caller went on before this turn was planned: take it back at once.
-            items = list(user_item_ids)
-            rollback = {"item_ids": items, "pcm": question_pcm, "pcm_item_ids": items}
-            steps.append({"group": request_id, "end_group": True, "rollback_turn": rollback})
+            steps.append({"group": request_id, "end_group": True, "rollback_turn": _rollback(turn)})
             return steps
-        held = outcome == "held"
-        turn = Turn(request_id, epoch, user_item_ids, question_pcm, context, held=held, think=think)
+        held = turn.held
         if held and spec is not None:
             turn.known_user_items = spec.known_items | frozenset(user_item_ids)
         self.turn = turn
@@ -270,8 +292,8 @@ class DuplexV0Turns:
                 stop_token_ids=list(STEP_AUDIO_TEXT_STOP_TOKEN_IDS),
                 output_kind=RequestOutputKind.FINAL_ONLY,
             )
-            audio = np.frombuffer(question_pcm, dtype="<f4")
-            prompt = build_judge_prompt(audio, prompt_version=self.options.judge_prompt)
+            pcm = np.frombuffer(b"".join(entry["pcm"] for entry in audio), dtype="<f4")
+            prompt = build_judge_prompt(pcm, prompt_version=self.options.judge_prompt)
             step: DuplexPluginStep = {
                 "group": request_id,
                 "submit_requests": [DuplexPluginRequest(JUDGE, 0, prompt, judge)],
@@ -282,6 +304,20 @@ class DuplexV0Turns:
         elif think:
             steps += self._advance(turn)
         return steps
+
+    def _own(
+        self, user_item_ids: tuple[str, ...], question: Sequence[QuestionAudio]
+    ) -> tuple[tuple[str, ...], tuple[DuplexRollbackAudio, ...]]:
+        """The items a new turn owns, and its audio per item."""
+        audio_items = [item for item, _ in question if item is not None]
+        owned = tuple(dict.fromkeys([*(i for i in user_item_ids if i not in self._read_items), *audio_items]))
+        self._read_items = frozenset(user_item_ids) | frozenset(audio_items)
+        audio: list[DuplexRollbackAudio] = []
+        for item, pcm in question:
+            # Audio the payload did not attribute belongs to the turn's last item.
+            item = item if item is not None else (owned[-1] if owned else None)
+            audio.append({"pcm": pcm} if item is None else {"pcm": pcm, "item_id": item})
+        return owned, tuple(audio)
 
     def _claim_speculation(self, user_item_ids: tuple[str, ...]) -> str | None:
         """The speculation this turn answers, if any: it answers the items the speculative commit added."""
@@ -433,8 +469,10 @@ class DuplexV0Turns:
         turn = self.turn
         if turn is None or not turn.held:
             return None
-        if not set(turn.user_item_ids) <= user_item_ids:
-            return self._withdraw(forget=True)  # its question was deleted: nothing to resume
+        if not set(turn.owned_items) <= user_item_ids:
+            # Part of its question was deleted. With none of its audio left, nothing resumes.
+            kept = any(entry.get("item_id") in user_item_ids for entry in turn.question)
+            return self._withdraw(forget=not kept)
         if user_item_ids - turn.known_user_items:
             return self._withdraw()
         return None
@@ -454,9 +492,7 @@ class DuplexV0Turns:
         if not scored:
             self.turn_taking.withdraw(forget=forget)
         self._drop_turn()
-        items = list(turn.user_item_ids)
-        rollback = {"item_ids": items, "pcm": turn.question_pcm, "pcm_item_ids": items}
-        return [{"group": turn.request_id, "end_group": True, "rollback_turn": rollback}]
+        return [{"group": turn.request_id, "end_group": True, "rollback_turn": _rollback(turn)}]
 
     def _barge_in(self, onset: np.ndarray, *, played_ms: int, response_id: str | None) -> Steps:
         turn = self.turn
@@ -464,18 +500,21 @@ class DuplexV0Turns:
         self._drop_turn()
         self.turn_taking.aligner.clear()
         onset_pcm = onset.astype("<f4", copy=False).tobytes()
+        onset_audio: list[DuplexRollbackAudio] = [{"pcm": onset_pcm}] if onset_pcm else []
         if turn is None:
-            return [{"rollback_turn": {"onset_pcm": onset_pcm}}]
+            return [{"rollback_turn": {"audio": onset_audio}}]
         step: DuplexPluginStep = {"group": turn.request_id, "end_group": True}
         if self.options.keep_interrupted and played_ms >= self.options.false_start_ms:
-            step["rollback_turn"] = {"onset_pcm": onset_pcm}
+            step["rollback_turn"] = {"audio": onset_audio}
             return [step]
-        question = list(turn.user_item_ids)
-        items = question + ([f"item_{response_id}"] if response_id is not None else [])
-        step["rollback_turn"] = {"item_ids": items, "onset_pcm": onset_pcm}
-        if self.options.false_start_ms > 0 and played_ms < self.options.false_start_ms:
-            # A false start: the question returns before the onset, unless the client deleted it.
-            step["rollback_turn"] |= {"pcm": turn.question_pcm, "pcm_item_ids": question}
+        # A false start: the question returns before the onset, except items the client deleted.
+        false_start = self.options.false_start_ms > 0 and played_ms < self.options.false_start_ms
+        step["rollback_turn"] = _rollback(
+            turn,
+            answer=f"item_{response_id}" if response_id is not None else None,
+            restore=false_start,
+            onset=onset_audio,
+        )
         return [step]
 
     def _advance(self, turn: Turn) -> Steps:
@@ -536,9 +575,39 @@ class DuplexV0Turns:
         self.speculation = None
 
 
-def question_pcm(payload: Mapping[str, object]) -> bytes:
+def _rollback(
+    turn: Turn,
+    *,
+    answer: str | None = None,
+    restore: bool = True,
+    onset: Sequence[DuplexRollbackAudio] = (),
+) -> DuplexRollbackTurn:
+    """Take back the items ``turn`` owns (and its ``answer``); ``restore`` their audio before ``onset``."""
+    items = [*turn.owned_items, *([answer] if answer is not None else [])]
+    return {"item_ids": items, "audio": [*(turn.question if restore else ()), *onset]}
+
+
+def question_audio(payload: Mapping[str, object]) -> tuple[QuestionAudio, ...]:
+    """The committed audio of ``payload``, split into its user items (``committed_audio_segments``)."""
     audio = payload.get("audio")
-    return base64.b64decode(audio) if isinstance(audio, str) and audio else b""
+    raw = base64.b64decode(audio) if isinstance(audio, str) and audio else b""
+    if not raw:
+        return ()
+    segments = payload.get("committed_audio_segments")
+    if isinstance(segments, list) and segments:
+        parts: list[QuestionAudio] = []
+        offset = 0
+        for segment in segments:
+            item = segment.get("item_id") if isinstance(segment, Mapping) else None
+            size = segment.get("byte_count") if isinstance(segment, Mapping) else None
+            if not isinstance(item, str) or not isinstance(size, int) or size < 0 or offset + size > len(raw):
+                break
+            parts.append((item, raw[offset : offset + size]))
+            offset += size
+        else:
+            return (*parts, (None, raw[offset:])) if offset < len(raw) else tuple(parts)
+    item = payload.get("realtime_item_id")
+    return ((item if isinstance(item, str) else None, raw),)
 
 
 def unanswered_user_item_ids(conversation: Sequence[object], item_ids: Sequence[object]) -> tuple[str, ...]:
@@ -552,4 +621,4 @@ def unanswered_user_item_ids(conversation: Sequence[object], item_ids: Sequence[
     )
 
 
-__all__ = ["DuplexV0Turns", "Speculation", "Turn", "TurnContext", "question_pcm", "unanswered_user_item_ids"]
+__all__ = ["DuplexV0Turns", "Speculation", "Turn", "TurnContext", "question_audio", "unanswered_user_item_ids"]

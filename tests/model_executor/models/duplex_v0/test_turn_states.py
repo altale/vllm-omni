@@ -28,6 +28,7 @@ from tests.model_executor.models.duplex_v0.helpers import (
 from vllm_omni.engine.duplex.commands import CancelResponse, CreateItem, DeleteItem
 from vllm_omni.engine.duplex.messages import DuplexSessionCommandMessage
 from vllm_omni.engine.duplex.plugin import DuplexDataPlaneContext, DuplexPluginRequest
+from vllm_omni.engine.duplex.session.helpers import advance_barge_in_epoch
 from vllm_omni.model_executor.models.duplex_v0 import FRAME_SAMPLES
 from vllm_omni.model_executor.models.duplex_v0.data_plane import DuplexV0DataPlane
 from vllm_omni.model_executor.models.duplex_v0.plugin import DuplexV0Options
@@ -70,8 +71,9 @@ async def _audio(turns: DuplexV0Turns, samples: np.ndarray, *, items: set[str], 
 
 
 def _start(turns: DuplexV0Turns, request_id: str, items: tuple[str, ...], *, epoch: int = 0) -> list:
+    question = ((items[-1] if items else None, b"q" * 4),)
     return turns.start_turn(
-        request_id, epoch=epoch, user_item_ids=items, question_pcm=b"q" * 4, context=_context(), think=False
+        request_id, epoch=epoch, user_item_ids=items, question=question, context=_context(), think=False
     )
 
 
@@ -117,7 +119,7 @@ async def test_speech_before_the_turn_is_planned_takes_the_turn_back_when_it_is(
         {
             "group": "r1",
             "end_group": True,
-            "rollback_turn": {"item_ids": ["u1"], "pcm": b"q" * 4, "pcm_item_ids": ["u1"]},
+            "rollback_turn": {"item_ids": ["u1"], "audio": [{"pcm": b"q" * 4, "item_id": "u1"}]},
         },
     ]
 
@@ -204,6 +206,20 @@ async def test_a_failed_submit_is_released_and_reported_after_the_actions_that_m
         assert _live(harness) == []
         await harness.settle()
         assert calls == [("g", "a", True, "RuntimeError")]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_submit_of_a_retired_epoch_never_reaches_the_plugin() -> None:
+    async with duplex_v0_session(JUDGE) as (harness, _):
+        calls = _spy(harness)
+        runner = harness.runner
+        harness.port.fail_submit = RuntimeError("stage0_busy")
+        await runner._apply_plugin_actions({"group": "g", "submit_requests": [_probe("a")]})
+        # A cancel ahead of the failure on the mailbox retired the epoch it was submitted in.
+        advance_barge_in_epoch(runner.session)
+        await harness.settle()
+        assert calls == []
+        assert _live(harness) == []
 
 
 @pytest.mark.asyncio
@@ -402,3 +418,54 @@ async def test_promoted_events_from_the_control_plane_hook_reach_the_client() ->
         plugin.step_control_plane_audio = promote
         await send(harness, silent(1))
         assert "response.output_audio_transcript.delta" in deltas(drain(harness))
+
+
+# --------------------------------------------------------------------------- #
+# Ownership: a rollback takes back only what its turn owns                    #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_judge_no_keeps_an_earlier_question_whose_reply_was_cancelled() -> None:
+    async with duplex_v0_session(JUDGE) as (harness, _):
+        drain(harness)
+        await send(harness, np.concatenate([voiced(3), silent(20)]))  # released by quiet
+        await _command(harness, CancelResponse())
+        (earlier,) = _item_ids(harness, "user")
+        await send(harness, np.concatenate([voiced(4), silent(3)]))
+        second = submission(harness, "stage0-turn")
+        assert len(prompt_audio_samples(second)) == 2  # the prompt reads both questions
+        push(harness, 0, submission(harness, "plugin-judge").context.request_id, text="no", finished=True)
+        await harness.settle()
+        # Only the held turn's own question is taken back, with its audio.
+        assert _item_ids(harness, "user") == [earlier]
+        assert harness.runner.model_state.audio_buffer.pending_byte_count == prompt_audio_samples(second)[-1] * 4
+
+
+@pytest.mark.asyncio
+async def test_deleting_part_of_a_held_question_takes_it_back_with_the_rest_of_its_audio() -> None:
+    turns = _turns()
+    await _audio(turns, np.concatenate([voiced(3), silent(3)]), items=set())
+    question = (("u1", b"a" * 4), ("u2", b"b" * 4))
+    turns.start_turn("r1", epoch=0, user_item_ids=("u1", "u2"), question=question, context=_context(), think=False)
+    assert turns.turn is not None and turns.turn.held
+    voiced_before = turns.turn_taking._turn_voiced
+    steps = turns.on_user_items_changed(frozenset({"u2"}))
+    rollback = {
+        "item_ids": ["u1", "u2"],
+        "audio": [{"pcm": b"a" * 4, "item_id": "u1"}, {"pcm": b"b" * 4, "item_id": "u2"}],
+    }
+    assert steps == [{"group": "r1", "end_group": True, "rollback_turn": rollback}]
+    # u2's audio comes back, so the caller's turn goes on with it.
+    assert turns.turn_taking._turn_voiced >= voiced_before
+
+
+@pytest.mark.asyncio
+async def test_a_rollback_restores_only_the_audio_of_items_that_still_exist() -> None:
+    async with duplex_v0_session(JUDGE) as (harness, _):
+        await _command(harness, CreateItem(item=_text_item("kept")))
+        runner = harness.runner
+        audio = [{"pcm": b"\x01" * 8, "item_id": "gone"}, {"pcm": b"\x02" * 8, "item_id": "kept"}, {"pcm": b"\x03" * 8}]
+        await runner._apply_plugin_actions({"group": "g", "rollback_turn": {"item_ids": ["kept"], "audio": audio}})
+        assert bytes(runner.model_state.audio_buffer._buf) == b"\x02" * 8 + b"\x03" * 8
+        assert _item_ids(harness, "user") == []

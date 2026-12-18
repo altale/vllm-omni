@@ -30,7 +30,7 @@ from tests.model_executor.models.duplex_v0.helpers import (
     user_items,
     voiced,
 )
-from vllm_omni.engine.duplex.commands import CreateItem, CreateResponse, DeleteItem
+from vllm_omni.engine.duplex.commands import CancelResponse, CreateItem, CreateResponse, DeleteItem
 from vllm_omni.engine.duplex.messages import CloseDuplexSessionMessage, DuplexSessionCommandMessage
 from vllm_omni.model_executor.models.duplex_v0 import FRAME_SAMPLES
 
@@ -196,6 +196,69 @@ async def test_keep_interrupted_keeps_the_question_and_the_heard_answer() -> Non
         roles = [m.get("role") for m in harness.runner.session.history]
         assert roles == ["user", "assistant"]
         assert harness.runner.model_state.audio_buffer.pending_byte_count == 3 * FRAME_SAMPLES * 4
+
+
+def _speech(frames: int) -> np.ndarray:
+    """Distinct voiced samples, so a sample written twice or lost shows."""
+    return np.random.default_rng(0).uniform(-0.3, 0.3, frames * FRAME_SAMPLES).astype(np.float32)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "chunk_samples", [FRAME_SAMPLES // 2, FRAME_SAMPLES, 2 * FRAME_SAMPLES, 1000, 5 * FRAME_SAMPLES]
+)
+async def test_a_barge_in_keeps_the_same_speech_whatever_the_chunk_size(chunk_samples: int) -> None:
+    async with duplex_v0_session(DIRECT) as (harness, backend):
+        await _playing_turn(harness, backend, played_ms=2500)
+        backend.actions = _wait(6) + [STOP]
+        speech = _speech(7)
+        await send(harness, speech, chunk_samples=chunk_samples)
+        assert "conversation.item.deleted" in types(drain(harness))
+        # Four onset frames before the STOP frame, then the STOP frame: every sample once.
+        buffered = bytes(harness.runner.model_state.audio_buffer._buf)
+        assert buffered == speech[2 * FRAME_SAMPLES :].tobytes()
+
+
+@pytest.mark.asyncio
+async def test_a_barge_in_writes_its_own_append_once() -> None:
+    async with duplex_v0_session(DIRECT) as (harness, backend):
+        await _playing_turn(harness, backend, played_ms=2500)
+        backend.actions = _wait(2) + [STOP]
+        speech = _speech(3)
+        await send(harness, speech, frame_by_frame=False)
+        # Nothing was dropped before the append that barged in: it is the input, once.
+        assert bytes(harness.runner.model_state.audio_buffer._buf) == speech.tobytes()
+
+
+@pytest.mark.asyncio
+async def test_a_barge_in_restores_the_dropped_remainder_of_the_previous_append() -> None:
+    async with duplex_v0_session(DIRECT) as (harness, backend):
+        await _playing_turn(harness, backend, played_ms=2500)
+        speech = _speech(3)
+        # 1.5 frames are dropped as backchannel; the STOP frame starts with their remainder.
+        backend.actions = _wait(1) + [STOP]
+        cut = FRAME_SAMPLES + FRAME_SAMPLES // 2
+        await send(harness, speech[:cut], frame_by_frame=False)
+        await send(harness, speech[cut:], frame_by_frame=False)
+        assert bytes(harness.runner.model_state.audio_buffer._buf) == speech.tobytes()
+
+
+@pytest.mark.asyncio
+async def test_a_false_start_keeps_an_earlier_question_whose_reply_was_cancelled() -> None:
+    async with duplex_v0_session(DIRECT) as (harness, backend):
+        drain(harness)
+        backend.actions = _wait(2) + [S]
+        await send(harness, voiced(3, amplitude=0.3))
+        await _command(harness, CancelResponse())
+        (earlier,) = harness.runner.session.history_item_ids
+        # The next turn reads the cancelled question too, but owns only its own.
+        await _playing_turn(harness, backend, played_ms=500)
+        assert prompt_audio_samples(submission(harness, "stage0-turn")) == [3 * FRAME_SAMPLES] * 2
+        backend.actions = _wait(2) + [STOP]
+        await send(harness, voiced(3, amplitude=0.2))
+        assert list(harness.runner.session.history_item_ids) == [earlier]
+        # Its question audio, then the onset, then the append that barged in.
+        assert harness.runner.model_state.audio_buffer.pending_byte_count == 6 * FRAME_SAMPLES * 4
 
 
 # --------------------------------------------------------------------------- #

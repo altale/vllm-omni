@@ -81,8 +81,16 @@ the next append drops the turn, and results of its requests never arrive.
 A held turn also belongs to the user items it was planned with. If the client
 adds a user item while the reply is held, the reply is withdrawn and the
 question audio returns, so the next commit answers both. If the client
-deletes the question, the reply is withdrawn without its audio and the
-scorer forgets the question's speech.
+deletes the question, the reply is withdrawn without that item's audio. When
+none of the question's audio is left, the scorer also forgets its speech.
+
+A turn's prompt reads every unanswered user item, but the turn owns only the
+items no earlier turn read. A rollback deletes and restores only those. A
+question whose reply was cancelled stays in the history as context of the
+next turn, so that turn's withdrawal or false start never takes it away. The
+turn keeps its audio per owned item, from the commit's
+`committed_audio_segments`, so a rollback restores the audio of the items that
+still exist.
 
 ## Turn lifecycle
 
@@ -118,12 +126,21 @@ acknowledgements and from the reply audio the controller heard.
 
 | Played audio and options | History | Input buffer |
 | --- | --- | --- |
-| Less than `false_start_ms` (2000 ms) | Question and answer removed | Question PCM, then the onset audio |
+| Less than `false_start_ms` (2000 ms) | Question and answer removed | The question's PCM (of its items that still exist), then the onset audio |
 | `keep_interrupted` | Answer kept as the runner truncates it for played audio | Onset audio |
 | Otherwise (default) | Question and answer removed | Onset audio |
 
 A false start therefore asks the caller's question again together with their
-new words. Upstream trims a kept answer to its last whole word. This port
+new words.
+
+The onset is the caller's speech before the STOP frame (at most four frames;
+400 ms of quiet starts a new onset) that the session dropped while the reply
+played. Every append scored during playback without a STOP is dropped as
+backchannel, including one too short for a whole frame. The append that
+barges in is written as usual, so the onset never repeats any of it, and a
+frame split across appends returns only the part that was dropped. With
+appends of up to 400 ms the input after a barge-in is the same for any chunk
+size. A longer append that barges in is written whole. Upstream trims a kept answer to its last whole word. This port
 keeps the runner's truncation.
 
 ## History and audio

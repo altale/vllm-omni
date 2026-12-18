@@ -538,16 +538,25 @@ class DuplexPluginRequest:
     final_stage_id: int | None = None
 
 
+class _RollbackPcm(TypedDict):
+    pcm: bytes
+
+
+class DuplexRollbackAudio(_RollbackPcm, total=False):
+    """Raw PCM a ``rollback_turn`` puts back, in the input buffer's format."""
+
+    #: The user item this audio was committed as: restored only while it still
+    #: exists. Without it the audio was never committed and always returns.
+    item_id: str
+
+
 class DuplexRollbackTurn(TypedDict, total=False):
     """A ``rollback_turn`` action: take a turn back as the client could."""
 
     #: History items to delete.
     item_ids: list[str]
-    #: Committed audio of ``pcm_item_ids``, restored only while all of them still exist.
-    pcm: bytes
-    pcm_item_ids: list[str]
-    #: Audio never committed (it follows ``pcm``); always restored.
-    onset_pcm: bytes
+    #: Audio restored at the front of the input buffer, in this order.
+    audio: list[DuplexRollbackAudio]
 
 
 class DuplexPluginStep(TypedDict, total=False):
@@ -847,9 +856,9 @@ class DuplexModelPlugin(ABC):
         3. ``release_requests``: request tags to abort.
         4. ``rollback_turn`` (``DuplexRollbackTurn``): cancel the group's
            response if it is the active one (the group names its request),
-           delete ``item_ids``, and restore raw audio at the front of the input
-           buffer: ``pcm`` only while every ``pcm_item_ids`` item still exists,
-           then ``onset_pcm``.
+           delete ``item_ids``, and restore ``audio`` at the front of the input
+           buffer; an entry with an ``item_id`` only while that item still
+           exists.
         5. ``promoted_model_events``: model output events emitted under the
            active response.
         6. ``submit_requests``: ``DuplexPluginRequest``s.

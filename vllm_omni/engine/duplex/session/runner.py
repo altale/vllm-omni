@@ -2035,12 +2035,15 @@ class DuplexSessionRunner:
         """Take a turn back as the client could: cancel its response, delete its items, keep its audio.
 
         Only the group's own response is cancelled: ``group`` names its request.
-        Committed audio returns only while the items it belongs to still exist,
+        Committed audio returns only while the item it belongs to still exists,
         so audio of an item the client deleted never comes back.
         """
         history = self.session.user_history_item_ids()
-        pcm_items = [str(i) for i in rollback.get("pcm_item_ids", ())]
-        restore_pcm = bool(pcm_items) and all(i in history for i in pcm_items)
+        pcm = b"".join(
+            entry["pcm"]
+            for entry in rollback.get("audio", ())
+            if entry.get("item_id") is None or entry.get("item_id") in history
+        )
         if group and self.session.active_request_id == group and self.session.active_response_id is not None:
             await self._on_command(CancelResponse())
         self._rolling_back = True
@@ -2050,7 +2053,6 @@ class DuplexSessionRunner:
                     await self._on_command(DeleteItem(item_id=str(item_id)))
         finally:
             self._rolling_back = False
-        pcm = (rollback.get("pcm", b"") if restore_pcm else b"") + rollback.get("onset_pcm", b"")
         if pcm:
             restore = getattr(self.model_state.audio_buffer, "prepend", None)
             if not callable(restore):

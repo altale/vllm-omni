@@ -103,9 +103,14 @@ async def duplex_v0_session(
         await manager.shutdown()
 
 
-async def send(harness: Harness, samples: np.ndarray, *, frame_by_frame: bool = True) -> None:
-    """Send audio in 80 ms appends (as the upstream client does), or as one append."""
-    chunks = np.split(samples, len(samples) // FRAME_SAMPLES) if frame_by_frame else [samples]
+async def send(
+    harness: Harness, samples: np.ndarray, *, frame_by_frame: bool = True, chunk_samples: int | None = None
+) -> None:
+    """Send audio in 80 ms appends (as the upstream client does), ``chunk_samples`` appends, or one append."""
+    if chunk_samples is not None:
+        chunks = [samples[i : i + chunk_samples] for i in range(0, len(samples), chunk_samples)]
+    else:
+        chunks = np.split(samples, len(samples) // FRAME_SAMPLES) if frame_by_frame else [samples]
     for chunk in chunks:
         cmd = AppendAudio(audio=np.asarray(chunk, dtype="<f4").tobytes(), format="pcm_f32le", sample_rate_hz=16_000)
         await harness.manager.handle(DuplexSessionCommandMessage(session_id=SESSION_ID, command=cmd))

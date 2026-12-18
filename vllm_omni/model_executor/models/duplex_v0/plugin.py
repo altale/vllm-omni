@@ -50,7 +50,7 @@ from vllm_omni.model_executor.models.duplex_v0.turn_taking import DuplexV0TurnTa
 from vllm_omni.model_executor.models.duplex_v0.turns import (
     DuplexV0Turns,
     TurnContext,
-    question_pcm,
+    question_audio,
     unanswered_user_item_ids,
 )
 
@@ -769,7 +769,7 @@ class DuplexV0Plugin(DuplexModelPlugin):
             request_id,
             epoch=int(getattr(fence, "epoch", 0)),
             user_item_ids=cast("tuple[str, ...]", session_config.get("_duplex_v0_turn_items", ())),
-            question_pcm=question_pcm(payload),
+            question=question_audio(payload),
             context=context,
             think=think,
         )

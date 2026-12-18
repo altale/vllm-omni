@@ -67,6 +67,7 @@ class PluginRequestRuntime:
     async def submit(self, group: str, request: DuplexPluginRequest) -> None:
         """Reserve and submit ``request``. A failure is released here and posted as the request's error."""
         session = self._ctx.session
+        epoch = session.epoch
         final_stage_id = request.stage_id if request.final_stage_id is None else request.final_stage_id
         request_id = duplex_resource_request_id(session.fence, f"{_ROLE_PREFIX}{request.tag}-{uuid.uuid4().hex[:8]}")
         try:
@@ -87,7 +88,7 @@ class PluginRequestRuntime:
             session.reserve_stage_request(request.stage_id, request_id, fence=context.fence)
             # Marked submitted before yielding, so a concurrent close aborts the request.
             session.request_resources[(request.stage_id, request_id)].submitted = True
-            self._live[request_id] = _LiveRequest(group, request.tag, request.stage_id, final_stage_id, session.epoch)
+            self._live[request_id] = _LiveRequest(group, request.tag, request.stage_id, final_stage_id, epoch)
             self._ctx.stage_port.ensure_request(context)
             self._ctx.manager.register_request(request_id, session.session_id)
             await self._ctx.stage_port.submit(
@@ -101,7 +102,14 @@ class PluginRequestRuntime:
             await self.release(request_id)
             self._post(
                 "plugin_request_output",
-                {"group": group, "tag": request.tag, "request_id": request_id, "error": exc, "submit_failed": True},
+                {
+                    "group": group,
+                    "tag": request.tag,
+                    "request_id": request_id,
+                    "epoch": epoch,
+                    "error": exc,
+                    "submit_failed": True,
+                },
             )
 
     def on_output(self, request_id: str, stage_id: int, output: object, *, finished: bool) -> bool:
@@ -127,9 +135,11 @@ class PluginRequestRuntime:
 
         A result is stale once its request was released (its group ended, it
         finished, or it was replaced) or its epoch retired. A submit failure was
-        released when it was posted and is delivered once.
+        released when it was posted and is delivered once, unless its epoch retired.
         """
         if payload.get("submit_failed") is True:
+            if payload.get("epoch") != self._ctx.session.epoch:
+                return None
             return str(payload["group"]), str(payload["tag"])
         request_id = payload.get("request_id")
         entry = self._live.get(request_id) if isinstance(request_id, str) else None
