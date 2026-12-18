@@ -816,6 +816,8 @@ class DuplexModelPlugin(ABC):
         - ``commit_turn``: commit the input buffer after this append and
           request a response, as a server-VAD turn end does.
         - ``control_plane_payload``: keys merged into the append payload.
+        - ``promoted_model_events``: model output events emitted at once under
+          the active response (an eager draft the policy released).
         - ``plugin_actions``: plugin actions run at once (see ``on_plugin_request_output``).
         """
         return None

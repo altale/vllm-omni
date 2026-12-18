@@ -2423,6 +2423,14 @@ class DuplexSessionRunner:
                 cp_payload = cp_event.get("control_plane_payload")
                 if isinstance(cp_payload, Mapping):
                     payload.update(cp_payload)
+                promoted_events = cp_event.get("promoted_model_events")
+                if isinstance(promoted_events, list) and promoted_events:
+                    for promoted_ev in promoted_events:
+                        if isinstance(promoted_ev, dict):
+                            await self.model._send_one_model_output_event(
+                                promoted_ev,
+                                expected_epoch=self.session.epoch,
+                            )
                 decision_override = cp_event.get("overlap_decision")
                 if isinstance(decision_override, Mapping):
                     plugin_overlap = decision_override

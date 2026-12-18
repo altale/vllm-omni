@@ -385,3 +385,20 @@ async def test_a_dropped_speculation_does_not_trim_older_audio_from_the_history(
         # A is back in the window once B is gone.
         clips = prompt_audio_samples(submission(harness, "stage0-turn"))
         assert len(clips) == 2 and clips[0] == 3 * FRAME_SAMPLES
+
+
+@pytest.mark.asyncio
+async def test_promoted_events_from_the_control_plane_hook_reach_the_client() -> None:
+    async with duplex_v0_session(JUDGE) as (harness, _):
+        drain(harness)
+        await send(harness, np.concatenate([voiced(3), silent(20)]))  # released by quiet
+        main = submission(harness, "stage0-turn").context.request_id
+        drain(harness)
+        plugin = harness.runner.plugin
+
+        async def promote(*args, **kwargs):
+            return {"promoted_model_events": [{"text": "Early reply!", "data_plane_request_id": main}]}
+
+        plugin.step_control_plane_audio = promote
+        await send(harness, silent(1))
+        assert "response.output_audio_transcript.delta" in deltas(drain(harness))
