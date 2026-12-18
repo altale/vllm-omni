@@ -171,9 +171,13 @@ class DuplexV0TurnTaking(TurnController):
         self._onset.extend(onset)
         self.aligner.start_reply()
 
-    def withdraw(self) -> None:
-        """A held reply is withdrawn; the caller's turn goes on with the speech heard since."""
-        self._turn_voiced += sum(1 for f in self._onset if frame_is_voiced(f, self.config.vad_db))
+    def withdraw(self, *, forget: bool = False) -> None:
+        """A held reply is withdrawn; the caller's turn goes on with the speech heard since.
+
+        ``forget``: the question itself is gone, so only that later speech counts.
+        """
+        heard = sum(1 for f in self._onset if frame_is_voiced(f, self.config.vad_db))
+        self._turn_voiced = heard if forget else self._turn_voiced + heard
         self._onset.clear()
 
     async def reset(self) -> None:

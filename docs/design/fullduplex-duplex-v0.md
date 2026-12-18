@@ -78,6 +78,11 @@ Every request and timer of a turn is in the turn's group, the id of its first
 request. Starting a new turn, a withdrawal and a barge-in end the old group.
 A planned turn belongs to its epoch: once a cancellation moves the epoch on,
 the next append drops the turn, and results of its requests never arrive.
+A held turn also belongs to the user items it was planned with. If the client
+adds a user item while the reply is held, the reply is withdrawn and the
+question audio returns, so the next commit answers both. If the client
+deletes the question, the reply is withdrawn without its audio and the
+scorer forgets the question's speech.
 
 ## Turn lifecycle
 
@@ -128,7 +133,12 @@ keep their audio: the plugin binds each turn's PCM to the history message
 that holds it and sends only the PCM whose messages are in the window. Audio
 committed in several parts and answered together binds to all of its
 messages. Once any of those messages is deleted, the PCM is dropped, because
-it cannot be split back into its parts.
+it cannot be split back into its parts. A message keeps the PCM it was first bound to: a turn
+cancelled before its answer stays unanswered, and the next commit binds only
+its own new messages. PCM is forgotten only once its messages fall out of the
+answered window. The per-prompt audio cap does not forget PCM, because
+unanswered audio it drops can return to the window after a withdrawal or a
+deletion.
 
 ## Testing
 

@@ -812,6 +812,10 @@ class DuplexEngineSession:
     def history_item_ids(self) -> Mapping[str, dict[str, object]]:
         return MappingProxyType({key: dict(value) for key, value in self._conversation.item_ids.items()})
 
+    def user_history_item_ids(self) -> frozenset[str]:
+        """Ids of the user items in history, without copying the messages."""
+        return frozenset(key for key, value in self._conversation.item_ids.items() if value.get("role") == "user")
+
     @property
     def pending_history_item_ids(self) -> Mapping[str, dict[str, object]]:
         return MappingProxyType({key: dict(value) for key, value in self._conversation.pending_item_ids.items()})

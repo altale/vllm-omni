@@ -2152,7 +2152,7 @@ keys in this order:
 | `end_group` | Abort the group's requests and cancel its timers |
 | `cancel_wakes` | Cancel the group's timers with these tags |
 | `release_requests` | Abort and release the group's requests with these tags |
-| `rollback_turn` | Cancel the group's response if it is the active one, delete `item_ids` with `DeleteItem`, then put `pcm` back at the front of the input buffer |
+| `rollback_turn` | Cancel the group's response if it is the active one, delete `item_ids` with `DeleteItem`, then put audio back at the front of the input buffer: `pcm` only if every `pcm_item_ids` item still exists, then `onset_pcm` |
 | `promoted_model_events` | Emit model events as the active response's own |
 | `submit_requests` | Submit `DuplexPluginRequest`s |
 | `fail_response` | Fail the group's response with this message if it is the active one |
@@ -2162,6 +2162,16 @@ A group names the request of its response, which is how `rollback_turn` and
 `fail_response` find it. A rollback uses the same commands a client could
 send, so it emits the same events and keeps the same history invariants. The
 runner stops applying actions once the session starts closing.
+`DuplexPluginStep` and `DuplexRollbackTurn` in `engine/duplex/plugin.py` type
+these mappings.
+
+Committed audio belongs to its items. A rollback restores it only while they
+exist, so a client that deleted a question never hears it asked again.
+After a client `conversation.item.create` or `conversation.item.delete`
+changes the user items, the runner calls `on_user_items_changed` with the
+user item ids, before any later mailbox event. A plugin can then drop work
+planned on the old conversation before its results arrive. The plugin's own
+rollback deletions do not call it.
 
 See the [duplex-v0 design](fullduplex-duplex-v0.md) for a plugin that uses
 these hooks.

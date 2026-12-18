@@ -19,7 +19,7 @@ from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from importlib import import_module
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 import pybase64 as base64
 from vllm.logger import init_logger
@@ -538,6 +538,32 @@ class DuplexPluginRequest:
     final_stage_id: int | None = None
 
 
+class DuplexRollbackTurn(TypedDict, total=False):
+    """A ``rollback_turn`` action: take a turn back as the client could."""
+
+    #: History items to delete.
+    item_ids: list[str]
+    #: Committed audio of ``pcm_item_ids``, restored only while all of them still exist.
+    pcm: bytes
+    pcm_item_ids: list[str]
+    #: Audio never committed (it follows ``pcm``); always restored.
+    onset_pcm: bytes
+
+
+class DuplexPluginStep(TypedDict, total=False):
+    """One plugin action mapping; its keys run in the order listed here."""
+
+    group: str
+    end_group: bool
+    cancel_wakes: list[str]
+    release_requests: list[str]
+    rollback_turn: DuplexRollbackTurn
+    promoted_model_events: list[dict[str, object]]
+    submit_requests: list[DuplexPluginRequest]
+    fail_response: str
+    wake_after_s: dict[str, float]
+
+
 @dataclass(frozen=True)
 class DuplexAuxiliaryRequest:
     """One private, non-resumable request ending at its selected stage.
@@ -817,9 +843,11 @@ class DuplexModelPlugin(ABC):
         1. ``end_group``: abort the group's requests and cancel its timers.
         2. ``cancel_wakes``: timer tags to cancel.
         3. ``release_requests``: request tags to abort.
-        4. ``rollback_turn``: cancel the group's response if it is the active
-           one (the group names its request), delete ``item_ids``, and restore
-           raw ``pcm`` at the front of the input buffer.
+        4. ``rollback_turn`` (``DuplexRollbackTurn``): cancel the group's
+           response if it is the active one (the group names its request),
+           delete ``item_ids``, and restore raw audio at the front of the input
+           buffer: ``pcm`` only while every ``pcm_item_ids`` item still exists,
+           then ``onset_pcm``.
         5. ``promoted_model_events``: model output events emitted under the
            active response.
         6. ``submit_requests``: ``DuplexPluginRequest``s.
@@ -833,6 +861,15 @@ class DuplexModelPlugin(ABC):
 
     def on_plugin_wake(self, state: DuplexModelSessionState, *, group: str, tag: str) -> object:
         """A ``wake_after_s`` timer that was neither cancelled nor replaced fired; return plugin actions."""
+        return None
+
+    def on_user_items_changed(self, state: DuplexModelSessionState, *, user_item_ids: frozenset[str]) -> object:
+        """A client edit added or deleted user items; return plugin actions.
+
+        ``user_item_ids`` is the session's user items after the edit. Called on
+        the session loop before any later mailbox event, so a plugin can drop
+        work planned on the old conversation before its results arrive.
+        """
         return None
 
     def on_history_item_deleted(self, *, state: DuplexModelSessionState, item_id: str) -> int:

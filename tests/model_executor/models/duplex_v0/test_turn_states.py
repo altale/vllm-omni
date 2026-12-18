@@ -12,6 +12,7 @@ from vllm.sampling_params import SamplingParams
 
 from tests.model_executor.models.duplex_v0.helpers import (
     JUDGE,
+    ack,
     deltas,
     done_status,
     drain,
@@ -24,7 +25,7 @@ from tests.model_executor.models.duplex_v0.helpers import (
     submission,
     voiced,
 )
-from vllm_omni.engine.duplex.commands import CancelResponse
+from vllm_omni.engine.duplex.commands import CancelResponse, CreateItem, DeleteItem
 from vllm_omni.engine.duplex.messages import DuplexSessionCommandMessage
 from vllm_omni.engine.duplex.plugin import DuplexDataPlaneContext, DuplexPluginRequest
 from vllm_omni.model_executor.models.duplex_v0 import FRAME_SAMPLES
@@ -64,7 +65,7 @@ def _context() -> TurnContext:
 
 async def _audio(turns: DuplexV0Turns, samples: np.ndarray, *, items: set[str], epoch: int = 0) -> dict:
     return await turns.on_audio(
-        samples, assistant_playing=False, played_ms=0, response_id=None, epoch=epoch, item_ids=frozenset(items)
+        samples, assistant_playing=False, played_ms=0, response_id=None, epoch=epoch, user_item_ids=frozenset(items)
     )
 
 
@@ -113,7 +114,11 @@ async def test_speech_before_the_turn_is_planned_takes_the_turn_back_when_it_is(
     steps = _start(turns, "r1", ("u1",))
     assert turns.turn is None
     assert steps == [
-        {"group": "r1", "end_group": True, "rollback_turn": {"item_ids": ["u1"], "pcm": b"q" * 4}},
+        {
+            "group": "r1",
+            "end_group": True,
+            "rollback_turn": {"item_ids": ["u1"], "pcm": b"q" * 4, "pcm_item_ids": ["u1"]},
+        },
     ]
 
 
@@ -281,3 +286,102 @@ async def test_withdrawing_and_speculating_again_in_one_append_answers_everythin
         assert any(first_judge in ids for ids, _ in harness.port.cleanups)
         assert harness.runner.model_state.turns.turn is not None
         assert harness.runner.model_state.turns.turn.held
+
+
+# --------------------------------------------------------------------------- #
+# Client edits and the audio a rollback restores                              #
+# --------------------------------------------------------------------------- #
+
+
+async def _command(harness, command) -> None:
+    await harness.manager.handle(DuplexSessionCommandMessage(session_id=SESSION_ID, command=command))
+    await harness.settle()
+
+
+def _text_item(item_id: str, text: str = "Also, in French?") -> dict[str, object]:
+    return {"id": item_id, "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
+
+
+def _item_ids(harness, role: str) -> list[str]:
+    session = harness.runner.session
+    return [k for k, m in session.history_item_ids.items() if m.get("role") == role]
+
+
+@pytest.mark.asyncio
+async def test_a_user_item_added_during_the_hold_withdraws_the_stale_reply() -> None:
+    async with duplex_v0_session(JUDGE) as (harness, _):
+        drain(harness)
+        await send(harness, np.concatenate([voiced(3), silent(3)]))
+        main = submission(harness, "stage0-turn").context.request_id
+        judge = submission(harness, "plugin-judge").context.request_id
+        await reply(harness, main, finished=False)
+        drain(harness)
+        await _command(harness, CreateItem(item=_text_item("txt1")))
+        events = drain(harness)
+        assert done_status(events) == ["cancelled"]
+        assert _item_ids(harness, "user") == ["txt1"]
+        # The question comes back and is asked again with the new text.
+        assert harness.runner.model_state.audio_buffer.pending_byte_count == 3 * FRAME_SAMPLES * 4
+        push(harness, 0, judge, text="yes", finished=True)
+        await harness.settle()
+        assert deltas(drain(harness)) == []
+        assert harness.runner.model_state.turns.turn is None
+
+
+@pytest.mark.asyncio
+async def test_deleting_the_held_question_withdraws_it_without_its_audio() -> None:
+    async with duplex_v0_session(JUDGE) as (harness, _):
+        drain(harness)
+        await send(harness, np.concatenate([voiced(3), silent(3)]))
+        main = submission(harness, "stage0-turn").context.request_id
+        await reply(harness, main, finished=False)
+        drain(harness)
+        (question,) = _item_ids(harness, "user")
+        await _command(harness, DeleteItem(item_id=question))
+        assert done_status(drain(harness)) == ["cancelled"]
+        assert harness.runner.model_state.audio_buffer.pending_byte_count == 0
+        # The deleted question no longer counts toward a turn: quiet commits nothing.
+        submitted = len(harness.port.submissions)
+        await send(harness, silent(25))
+        assert len(harness.port.submissions) == submitted
+        assert _item_ids(harness, "user") == []
+
+
+@pytest.mark.asyncio
+async def test_a_turn_cancelled_before_its_answer_keeps_its_own_audio() -> None:
+    async with duplex_v0_session(JUDGE) as (harness, _):
+        drain(harness)
+        await send(harness, np.concatenate([voiced(3), silent(20)]))  # released by quiet
+        first = submission(harness, "stage0-turn").context.request_id
+        await _command(harness, CancelResponse())
+        await send(harness, np.concatenate([voiced(4), silent(3)]))
+        second = submission(harness, "stage0-turn")
+        assert second.context.request_id != first
+        # Both questions, each with its own audio: the first one's is not in this commit.
+        assert prompt_audio_samples(second) == [3 * FRAME_SAMPLES, 20 * FRAME_SAMPLES]
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_speculation_does_not_trim_older_audio_from_the_history() -> None:
+    async with duplex_v0_session({**JUDGE, "max_history_turns": 1}) as (harness, _):
+        drain(harness)
+        # Turn A, answered.
+        await send(harness, np.concatenate([voiced(3), silent(3)]))
+        a_main = submission(harness, "stage0-turn").context.request_id
+        a_judge = submission(harness, "plugin-judge").context.request_id
+        push(harness, 0, a_judge, text="yes", finished=True)
+        await reply(harness, a_main)
+        await ack(harness, 10_000)
+        # Turn B, cancelled while held: it stays unanswered.
+        await send(harness, np.concatenate([voiced(4), silent(3)]))
+        await _command(harness, CancelResponse())
+        (_, b_item) = _item_ids(harness, "user")
+        # Turn C: its prompt holds A, B and C, capped to the last two clips.
+        await send(harness, np.concatenate([voiced(5), silent(3)]))
+        assert prompt_audio_samples(submission(harness, "stage0-turn")) == [4 * FRAME_SAMPLES, 5 * FRAME_SAMPLES]
+        await send(harness, voiced(2))  # C is withdrawn
+        await _command(harness, DeleteItem(item_id=b_item))
+        await send(harness, silent(3))
+        # A is back in the window once B is gone.
+        clips = prompt_audio_samples(submission(harness, "stage0-turn"))
+        assert len(clips) == 2 and clips[0] == 3 * FRAME_SAMPLES

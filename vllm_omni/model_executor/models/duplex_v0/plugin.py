@@ -285,6 +285,11 @@ class DuplexV0Options:
         return cls(**parsed)
 
 
+def _user_item_ids(session: object) -> frozenset[str]:
+    ids = getattr(session, "user_history_item_ids", None)
+    return ids() if callable(ids) else frozenset()
+
+
 def _drop_deleted_audio(state: DuplexV0PluginSessionState, conversation: object) -> None:
     """Keep PCM only while every user message it is bound to is still in the conversation.
 
@@ -526,9 +531,12 @@ class DuplexV0Plugin(DuplexModelPlugin):
             and isinstance(m.get("content"), list)
             and any(isinstance(p, Mapping) and p.get("type") == "audio_url" for p in m["content"])
         )
+        # An item already bound keeps its own audio: a turn cancelled before it was
+        # answered stays unanswered, but its audio is not in this payload.
+        bound = {id(x) for k, _ in state.audio_history for x in k}
+        pending = tuple(c for c in pending if id(c) not in bound)
         if not pending:
             return False
-        state.audio_history = [(k, v) for k, v in state.audio_history if not any(a is b for a in pending for b in k)]
         state.audio_history.append((pending, dict(payload)))
         return True
 
@@ -538,11 +546,10 @@ class DuplexV0Plugin(DuplexModelPlugin):
         *,
         state: DuplexModelSessionState,
         payload: dict[str, object],
-        bind_history: bool = True,
     ) -> dict[str, object]:
         assert isinstance(state, DuplexV0PluginSessionState)
         _drop_deleted_audio(state, config.get("conversation", []))
-        current_in_history = self._bind_audio_history(config, state=state, payload=payload) if bind_history else False
+        current_in_history = self._bind_audio_history(config, state=state, payload=payload)
         raw_hist = config.get("conversation", [])
         history = list(raw_hist) if isinstance(raw_hist, Sequence) else []
         unanswered_idx = unanswered_turn_start(history)
@@ -582,9 +589,11 @@ class DuplexV0Plugin(DuplexModelPlugin):
             audio_bindings.append(None)
             messages.append({"role": "user", "content": [{"type": "audio"}]})
         messages, audios = _cap_audio_turns(messages, audios, max_audios=self._options.max_history_turns + 1)
-        # The window only slides forward and deleted turns never return, so PCM
-        # outside this prompt is never read again (upstream trims its history).
-        kept = {id(b) for b in audio_bindings[len(audio_bindings) - len(audios) :] if b is not None}
+        # The window of answered turns only slides forward, so PCM before it is
+        # never read again (upstream trims its history). The audio cap is not
+        # applied here: unanswered audio this prompt drops can still be deleted
+        # or taken back, which would let older turns into the next prompt.
+        kept = {id(b) for b in audio_bindings if b is not None}
         state.audio_history = [b for b in state.audio_history if id(b) in kept]
         return {
             **config,
@@ -687,7 +696,7 @@ class DuplexV0Plugin(DuplexModelPlugin):
             played_ms=committed_ms if isinstance(committed_ms, int) else 0,
             response_id=getattr(session, "active_response_id", None) or getattr(session, "last_response_id", None),
             epoch=epoch if isinstance(epoch, int) else 0,
-            item_ids=frozenset(str(i) for i in getattr(session, "history_item_ids", ())),
+            user_item_ids=_user_item_ids(session),
         )
 
     def on_plugin_request_output(
@@ -704,6 +713,9 @@ class DuplexV0Plugin(DuplexModelPlugin):
 
     def on_plugin_wake(self, state: DuplexModelSessionState, *, group: str, tag: str) -> object:
         return self._turns(state).on_wake(group, tag)
+
+    def on_user_items_changed(self, state: DuplexModelSessionState, *, user_item_ids: frozenset[str]) -> object:
+        return self._turns(state).on_user_items_changed(user_item_ids)
 
     def plan_append(
         self,

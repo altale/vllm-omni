@@ -94,6 +94,8 @@ from vllm_omni.engine.duplex.plugin import (
     DuplexModelPlugin,
     DuplexModelSessionState,
     DuplexPluginRequest,
+    DuplexPluginStep,
+    DuplexRollbackTurn,
     DuplexUnitDecision,
     PcmAppendReservation,
     settle_response_runtime,
@@ -376,6 +378,7 @@ class DuplexSessionRunner:
         )
         self.out = SessionEmitter(self.ctx, promote_deferred_overlap=self._promote_deferred_overlap_later)
         self.memory = SessionMemoryRuntime(self.ctx, post=self._post_memory_event, wake=self._wake_memory)
+        self._rolling_back = False
         self.plugin_requests = PluginRequestRuntime(self.ctx, post=self._post_memory_event)
         calibration = plugin.history_calibrator(manager.runtime_config) if session.capabilities.emits_audio else None
         if calibration is not None:
@@ -1581,6 +1584,7 @@ class DuplexSessionRunner:
         elif isinstance(command, GetSessionStats):
             self._on_get_session_stats(command)
         elif isinstance(command, CreateItem):
+            user_items_before = session.user_history_item_ids()
             previous_user_items = session.unanswered_user_items()
             control = resolve_create_item(projector, command)
             self._emit_events(control.events)
@@ -1588,7 +1592,9 @@ class DuplexSessionRunner:
                 await self._run_internal_payload(payload)
             if session.unanswered_user_items() > previous_user_items:
                 self.memory.note_user_item(command.payload(), str(command.item["id"]))
+            await self._note_user_items_changed(user_items_before)
         elif isinstance(command, DeleteItem):
+            user_items_before = session.user_history_item_ids()
             deleted_user_source = bool(session.user_source_ids_for_items((command.item_id,)))
             control = resolve_delete_item(projector, command)
             self._emit_events(control.events)
@@ -1600,6 +1606,7 @@ class DuplexSessionRunner:
                     session.release_input_bytes(
                         self.plugin.on_history_item_deleted(state=self.model_state, item_id=command.item_id)
                     )
+            await self._note_user_items_changed(user_items_before)
         elif isinstance(command, TruncateItem):
             if not self.control.check_audio_truncate_support(event_id=command.event_id):
                 return
@@ -1961,6 +1968,13 @@ class DuplexSessionRunner:
         self._finalized_tool_calls.clear()
         self._applied_tool_call_settlements.clear()
 
+    async def _note_user_items_changed(self, before: frozenset[str]) -> None:
+        if self._rolling_back:
+            return  # the plugin's own rollback, not a client edit
+        after = self.session.user_history_item_ids()
+        if after != before and self._plugin_actions_apply():
+            await self._apply_plugin_actions(self.plugin.on_user_items_changed(self.model_state, user_item_ids=after))
+
     def _plugin_actions_apply(self) -> bool:
         return not self.run.closing and self.session.state == DuplexSessionState.OPEN
 
@@ -1978,10 +1992,10 @@ class DuplexSessionRunner:
         for step in batch:
             if not isinstance(step, Mapping) or not self._plugin_actions_apply():
                 return
-            if not await self._apply_plugin_step(step):
+            if not await self._apply_plugin_step(cast("DuplexPluginStep", step)):
                 return
 
-    async def _apply_plugin_step(self, step: Mapping[str, object]) -> bool:
+    async def _apply_plugin_step(self, step: DuplexPluginStep) -> bool:
         requests = self.plugin_requests
         group = str(step.get("group", ""))
         if step.get("end_group") is True:
@@ -1992,7 +2006,7 @@ class DuplexSessionRunner:
             await requests.release_tag(group, tag)
         rollback = step.get("rollback_turn")
         if isinstance(rollback, Mapping) and self._plugin_actions_apply():
-            await self._rollback_turn(rollback, group=group)
+            await self._rollback_turn(cast("DuplexRollbackTurn", rollback), group=group)
         for promoted in _list(step.get("promoted_model_events")):
             if not self._plugin_actions_apply():
                 return False
@@ -2017,22 +2031,30 @@ class DuplexSessionRunner:
                 requests.wake_after(group, str(tag), float(delay_s))
         return self._plugin_actions_apply()
 
-    async def _rollback_turn(self, rollback: Mapping[str, object], *, group: str) -> None:
+    async def _rollback_turn(self, rollback: DuplexRollbackTurn, *, group: str) -> None:
         """Take a turn back as the client could: cancel its response, delete its items, keep its audio.
 
         Only the group's own response is cancelled: ``group`` names its request.
+        Committed audio returns only while the items it belongs to still exist,
+        so audio of an item the client deleted never comes back.
         """
+        history = self.session.user_history_item_ids()
+        pcm_items = [str(i) for i in rollback.get("pcm_item_ids", ())]
+        restore_pcm = bool(pcm_items) and all(i in history for i in pcm_items)
         if group and self.session.active_request_id == group and self.session.active_response_id is not None:
             await self._on_command(CancelResponse())
-        item_ids = rollback.get("item_ids")
-        for item_id in item_ids if isinstance(item_ids, list | tuple) else ():
-            if str(item_id) in self.session.history_item_ids:
-                await self._on_command(DeleteItem(item_id=str(item_id)))
-        pcm = rollback.get("pcm")
-        if isinstance(pcm, bytes | bytearray) and pcm:
+        self._rolling_back = True
+        try:
+            for item_id in rollback.get("item_ids", ()):
+                if str(item_id) in self.session.history_item_ids:
+                    await self._on_command(DeleteItem(item_id=str(item_id)))
+        finally:
+            self._rolling_back = False
+        pcm = (rollback.get("pcm", b"") if restore_pcm else b"") + rollback.get("onset_pcm", b"")
+        if pcm:
             restore = getattr(self.model_state.audio_buffer, "prepend", None)
             if not callable(restore):
-                raise TypeError("rollback_turn pcm needs an input buffer with prepend()")
+                raise TypeError("rollback_turn audio needs an input buffer with prepend()")
             added = int(restore(bytes(pcm)))
             if added > 0:
                 self.session.reserve_input_bytes(added, limit=sys.maxsize)

@@ -30,7 +30,8 @@ from tests.model_executor.models.duplex_v0.helpers import (
     user_items,
     voiced,
 )
-from vllm_omni.engine.duplex.messages import CloseDuplexSessionMessage
+from vllm_omni.engine.duplex.commands import CreateItem, CreateResponse, DeleteItem
+from vllm_omni.engine.duplex.messages import CloseDuplexSessionMessage, DuplexSessionCommandMessage
 from vllm_omni.model_executor.models.duplex_v0 import FRAME_SAMPLES
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -110,6 +111,11 @@ async def test_backchannel_while_the_reply_plays_keeps_it_and_buffers_nothing() 
 # --------------------------------------------------------------------------- #
 
 
+async def _command(harness, command) -> None:
+    await harness.manager.handle(DuplexSessionCommandMessage(session_id=SESSION_ID, command=command))
+    await harness.settle()
+
+
 async def _playing_turn(harness, backend, *, played_ms: int) -> str:
     backend.actions = _wait(2) + [S]
     await send(harness, voiced(3, amplitude=0.3))
@@ -145,6 +151,38 @@ async def test_barge_in_after_the_false_start_window_drops_the_turn_and_keeps_th
         await _playing_turn(harness, backend, played_ms=2500)
         backend.actions = _wait(2) + [STOP]
         await send(harness, voiced(3, amplitude=0.2))
+        assert not harness.runner.session.history
+        assert harness.runner.model_state.audio_buffer.pending_byte_count == 3 * FRAME_SAMPLES * 4
+
+
+@pytest.mark.asyncio
+async def test_a_false_start_never_restores_a_question_the_client_deleted() -> None:
+    async with duplex_v0_session(DIRECT) as (harness, backend):
+        await _playing_turn(harness, backend, played_ms=500)
+        ids = harness.runner.session.history_item_ids
+        (question,) = [k for k, m in ids.items() if m.get("role") == "user"]
+        await _command(harness, DeleteItem(item_id=question))
+        backend.actions = _wait(2) + [STOP]
+        await send(harness, voiced(3, amplitude=0.2))
+        assert not harness.runner.session.history
+        assert harness.runner.model_state.audio_buffer.pending_byte_count == 3 * FRAME_SAMPLES * 4
+
+
+@pytest.mark.asyncio
+async def test_a_false_start_of_a_reply_to_text_takes_the_text_turn_back() -> None:
+    async with duplex_v0_session(DIRECT) as (harness, backend):
+        drain(harness)
+        item = {"id": "txt1", "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hi"}]}
+        await _command(harness, CreateItem(item=item))
+        await _command(harness, CreateResponse())
+        main = submission(harness, "stage0-turn")
+        assert "audio" not in main.prompt.get("multi_modal_data", {})
+        await reply(harness, main.context.request_id, "Hello there.", audio=96_000)
+        await ack(harness, 500)
+        drain(harness)
+        backend.actions = _wait(2) + [STOP]
+        await send(harness, voiced(3, amplitude=0.2))
+        assert "conversation.item.deleted" in types(drain(harness))
         assert not harness.runner.session.history
         assert harness.runner.model_state.audio_buffer.pending_byte_count == 3 * FRAME_SAMPLES * 4
 
