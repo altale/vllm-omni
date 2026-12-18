@@ -5,7 +5,17 @@
 A turn starts as an ordinary committed user turn with a response. Its first
 request is the answer, or Think-First Phase 1. This module only decides; the
 runner acts on the plugin actions it returns (see
-``DuplexModelPlugin.on_plugin_request_output``):
+``DuplexModelPlugin.on_plugin_request_output``). Every action is scoped to the
+turn's group, its first request's id, so ending a turn stops all its plugin
+requests and timers at once, and a result of an earlier turn never reaches the
+current one. Actions are lists applied in order, one entry per decision.
+
+Whether a reply is held lives here alone (``holding``); the frame scorer gets
+it as an input. A speculative start first exists as a ``Speculation``: the
+commit it asked for, identified by the user items the commit adds. It becomes
+the held turn only when a planned turn answers those items, and a commit that
+adds no item discards it. Once planned, a turn belongs to its epoch: a newer
+epoch means its response was cancelled.
 
 - Speculative turn (``judge``): the turn commits at once, its output is held
   here, and the endpoint judge runs as a plugin request. ``yes``, a judge
@@ -55,6 +65,7 @@ if TYPE_CHECKING:
 
 E = TurnControllerEvent
 Actions = dict[str, object]
+Steps = list[Actions]
 
 JUDGE, LEAD_IN, ANSWER = "judge", "leadin", "answer"
 #: Longest wait for a playing lead-in to finish before Phase 2 starts without it.
@@ -63,17 +74,6 @@ LEAD_IN_WAIT_S = 30.0
 _LISTEN = {"action": "listen", "reason": "duplex_v0_held", "buffer_audio": True, "defer_runtime_append": True}
 _CONTINUE = {"action": "continue_output", "reason": "duplex_v0_backchannel", "buffer_audio": False}
 _BARGE_IN = {"action": "barge_in", "reason": "duplex_v0_stop", "cancel_reason": "turn_detected", "buffer_audio": True}
-
-
-def merge_actions(into: Actions, more: Mapping[str, object] | None) -> Actions:
-    for key, value in (more or {}).items():
-        if isinstance(value, list) and isinstance(into.get(key), list):
-            into[key] = [*into[key], *value]  # type: ignore[misc]
-        elif isinstance(value, dict) and isinstance(into.get(key), dict):
-            into[key] = {**into[key], **value}  # type: ignore[dict-item]
-        else:
-            into[key] = value
-    return into
 
 
 def _completion_text(output: object) -> str:
@@ -102,8 +102,19 @@ class TurnContext:
 
 
 @dataclass
+class Speculation:
+    """A speculative start whose commit has not been planned as a turn yet."""
+
+    #: Items present before the commit: the commit's own items are the new ones.
+    known_items: frozenset[str]
+    #: The caller resumed, or the quiet ran out, before the turn was planned.
+    outcome: Literal["held", "withdrawn", "released"] = "held"
+
+
+@dataclass
 class Turn:
     request_id: str
+    epoch: int
     user_item_ids: tuple[str, ...]
     question_pcm: bytes
     context: TurnContext
@@ -112,8 +123,12 @@ class Turn:
     held_events: list[dict[str, object]] = field(default_factory=list)
     thought: list[str] = field(default_factory=list)
     phase1_done: bool = False
+    #: Playback of the lead-in: not asked for, waiting for quiet, playing, over.
     lead_in: Literal["none", "pending", "playing", "done"] = "none"
+    #: Lead-in output generated while it waits for quiet.
     lead_in_events: list[dict[str, object]] = field(default_factory=list)
+    #: Whether the lead-in request finished generating (independent of playback).
+    lead_in_generated: bool = False
     answering: bool = False
 
 
@@ -127,29 +142,45 @@ class DuplexV0Turns:
         self.data_plane = data_plane
         self.turn_taking = turn_taking
         self.turn: Turn | None = None
-        self._next_held = False
+        self.speculation: Speculation | None = None
+
+    @property
+    def holding(self) -> bool:
+        """Whether a speculative reply is held: speech now withdraws it and quiet releases it."""
+        spec = self.speculation
+        return (spec is not None and spec.outcome == "held") or (self.turn is not None and self.turn.held)
 
     # ------------------------------------------------------------------ #
     # Caller audio                                                       #
     # ------------------------------------------------------------------ #
 
     async def on_audio(
-        self, pcm16k: np.ndarray, *, assistant_playing: bool, played_ms: int, response_id: str | None
+        self,
+        pcm16k: np.ndarray,
+        *,
+        assistant_playing: bool,
+        played_ms: int,
+        response_id: str | None,
+        epoch: int,
+        item_ids: frozenset[str],
     ) -> Actions:
         """Score caller audio; return the hook result for this append."""
-        tt = self.turn_taking
+        steps = self._sync(epoch=epoch, item_ids=item_ids)
         result: Actions = {}
         overlap: Mapping[str, object] | None = None
-        for out in await tt.step(pcm16k, assistant_playing=assistant_playing and not tt.held):
+        outputs = await self.turn_taking.step(
+            pcm16k, assistant_playing=assistant_playing and not self.holding, held=self.holding
+        )
+        for out in outputs:
             if out.event is E.EAGER_END:
                 result["commit_turn"] = True
-                self._next_held = True
+                self.speculation = Speculation(known_items=item_ids)
             elif out.event is E.TURN_END and out.metadata.get("release"):
-                merge_actions(result, self._release())
+                steps += self._release(scored=True)
             elif out.event is E.TURN_END:
                 result["commit_turn"] = True
             elif out.event is E.RESUMED:
-                merge_actions(result, self._withdraw())
+                steps += self._withdraw(scored=True)
                 overlap = None
             elif out.event is E.TAKEN:
                 onset = np.asarray(out.metadata.get("onset", ()), dtype=np.float32)
@@ -162,9 +193,29 @@ class DuplexV0Turns:
             overlap = _LISTEN  # the caller's words during a hold belong to the turn
         if overlap is not None:
             result["overlap_decision"] = dict(overlap)
-        if turn is not None and turn is self.turn and turn.lead_in == "pending" and self._lead_in_may_play():
-            merge_actions(result, self._play_lead_in(turn))
+        if turn is not None and turn.lead_in == "pending" and self._lead_in_may_play():
+            steps += self._play_lead_in(turn)
+        if steps:
+            result["plugin_actions"] = steps
         return result
+
+    def _sync(self, *, epoch: int, item_ids: frozenset[str]) -> Steps:
+        """Forget what the session has moved past since the last append.
+
+        A newer epoch means the turn's response was cancelled, so its requests
+        are gone. A speculative commit that added no item never became a turn.
+        """
+        steps: Steps = []
+        spec = self.speculation
+        if spec is not None and not item_ids - spec.known_items:
+            self.speculation = None
+            if spec.outcome == "held":
+                self.turn_taking.withdraw()
+        turn = self.turn
+        if turn is not None and turn.epoch != epoch:
+            self._drop_turn()
+            steps.append({"group": turn.request_id, "end_group": True})
+        return steps
 
     def _lead_in_may_play(self) -> bool:
         return self.turn_taking.silence_ms >= self.options.lead_in_after_ms
@@ -177,20 +228,35 @@ class DuplexV0Turns:
         self,
         request_id: str,
         *,
+        epoch: int,
         user_item_ids: tuple[str, ...],
         question_pcm: bytes,
         context: TurnContext,
         think: bool,
-    ) -> Actions:
+    ) -> Steps:
         """A committed turn's first request is planned; return the actions submitted with it."""
-        held, self._next_held = self._next_held, False
-        self._drop_turn()
-        turn = Turn(request_id, user_item_ids, question_pcm, context, held=held, think=think)
+        steps: Steps = []
+        old = self.turn
+        if old is not None:
+            self._drop_turn()
+            steps.append({"group": old.request_id, "end_group": True})
+        outcome = self._claim_speculation(user_item_ids)
+        if outcome == "withdrawn":
+            # The caller went on before this turn was planned: take it back at once.
+            steps.append(
+                {
+                    "group": request_id,
+                    "end_group": True,
+                    "rollback_turn": {"item_ids": list(user_item_ids), "pcm": question_pcm},
+                }
+            )
+            return steps
+        held = outcome == "held"
+        turn = Turn(request_id, epoch, user_item_ids, question_pcm, context, held=held, think=think)
         self.turn = turn
         if not held:
             self.turn_taking.aligner.start_reply()
         self.data_plane.taps[request_id] = lambda output, events: self._tap(turn, output, events)
-        actions: Actions = {}
         if held:
             judge = _stage0_sampling(
                 context.sampling,
@@ -203,12 +269,23 @@ class DuplexV0Turns:
             )
             audio = np.frombuffer(question_pcm, dtype="<f4")
             prompt = build_judge_prompt(audio, prompt_version=self.options.judge_prompt)
-            actions["submit_requests"] = [DuplexPluginRequest(JUDGE, 0, prompt, judge)]
+            step: Actions = {"group": request_id, "submit_requests": [DuplexPluginRequest(JUDGE, 0, prompt, judge)]}
             if self.options.judge_request_timeout_s > 0:
-                actions["wake_after_s"] = {JUDGE: self.options.judge_request_timeout_s}
+                step["wake_after_s"] = {JUDGE: self.options.judge_request_timeout_s}
+            steps.append(step)
         elif think:
-            merge_actions(actions, self._advance(turn))
-        return actions
+            steps += self._advance(turn)
+        return steps
+
+    def _claim_speculation(self, user_item_ids: tuple[str, ...]) -> str | None:
+        """The speculation this turn answers, if any: it answers the items the speculative commit added."""
+        spec = self.speculation
+        if spec is None:
+            return None
+        if not set(user_item_ids) - spec.known_items:
+            return None  # an earlier commit's turn: the speculation's commit is still to come
+        self.speculation = None
+        return spec.outcome
 
     def think_sampling(self, base: object) -> object:
         return _stage0_sampling(
@@ -267,8 +344,14 @@ class DuplexV0Turns:
         self._heard(out)
         return out
 
-    def on_request_output(self, tag: str, output: object | None, *, finished: bool, error: object) -> Actions | None:
+    def _current(self, group: str) -> Turn | None:
         turn = self.turn
+        return turn if turn is not None and turn.request_id == group else None
+
+    def on_request_output(
+        self, group: str, tag: str, output: object | None, *, finished: bool, error: object
+    ) -> Steps | None:
+        turn = self._current(group)
         if turn is None:
             return None
         if tag == JUDGE:
@@ -283,99 +366,110 @@ class DuplexV0Turns:
             events = [] if output is None else self.data_plane.project_output(output, context=turn.context.projection)
             if turn.lead_in == "pending" and not self._lead_in_may_play():
                 turn.lead_in_events.extend(events)
-                if finished:
-                    turn.lead_in_events.append({"_lead_in_finished": True})
+                turn.lead_in_generated = finished
                 return None
-            actions: Actions = {}
+            steps: Steps = []
             if turn.lead_in == "pending":
-                merge_actions(actions, self._play_lead_in(turn))
-            actions.setdefault("promoted_model_events", [])
-            actions["promoted_model_events"] += self._as_response(turn, events, final=False)  # type: ignore[operator]
-            if finished:
+                steps += self._play_lead_in(turn)
+            steps.append({"group": group, "promoted_model_events": self._as_response(turn, events, final=False)})
+            if finished and turn.lead_in != "done":
                 turn.lead_in = "done"
-                merge_actions(actions, self._advance(turn))
-            return actions
+                steps += self._advance(turn)
+            return steps
         if tag == ANSWER:
             if error is not None:
-                return {"fail_response": f"Think-First Phase 2 failed: {error}"}
+                return [{"group": group, "fail_response": f"Think-First Phase 2 failed: {error}"}]
             events = [] if output is None else self.data_plane.project_output(output, context=turn.context.projection)
-            return {"promoted_model_events": self._as_response(turn, events, final=True)}
+            return [{"group": group, "promoted_model_events": self._as_response(turn, events, final=True)}]
         return None
 
-    def on_wake(self, tag: str) -> Actions | None:
-        turn = self.turn
+    def on_wake(self, group: str, tag: str) -> Steps | None:
+        turn = self._current(group)
         if turn is None:
             return None
         if tag == JUDGE and turn.held:
             return self._release()  # fail-open, as upstream on a slow judge
         if tag == LEAD_IN and turn.lead_in == "playing":
             turn.lead_in = "done"
-            return merge_actions({"release_requests": [LEAD_IN]}, self._advance(turn))
+            return [{"group": group, "release_requests": [LEAD_IN]}, *self._advance(turn)]
         return None
 
     # ------------------------------------------------------------------ #
     # Transitions                                                        #
     # ------------------------------------------------------------------ #
 
-    def _release(self) -> Actions:
+    def _release(self, *, scored: bool = False) -> Steps:
+        """Let the held reply play. ``scored``: the frame scorer already let go itself."""
+        spec = self.speculation
+        if spec is not None and spec.outcome == "held":
+            spec.outcome = "released"
+            return []
         turn = self.turn
         if turn is None or not turn.held:
-            return {}
+            return []
         turn.held = False
-        if self.turn_taking.held:
-            self.turn_taking.release()
-        else:
+        if scored:
             self.turn_taking.aligner.start_reply()
-        actions: Actions = {"release_requests": [JUDGE], "cancel_wakes": [JUDGE]}
+        else:
+            self.turn_taking.release()
         events, turn.held_events = turn.held_events, []
         self._heard(events)
+        step: Actions = {"group": turn.request_id, "release_requests": [JUDGE], "cancel_wakes": [JUDGE]}
         if events:
-            actions["promoted_model_events"] = events
+            step["promoted_model_events"] = events
+        steps = [step]
         if turn.think:
-            merge_actions(actions, self._advance(turn))
-        return actions
+            steps += self._advance(turn)
+        return steps
 
-    def _withdraw(self) -> Actions:
+    def _withdraw(self, *, scored: bool = False) -> Steps:
+        """Take the held reply back. ``scored``: the frame scorer already counted the new speech."""
+        spec = self.speculation
+        if spec is not None and spec.outcome == "held":
+            spec.outcome = "withdrawn"
+            return []
         turn = self.turn
         if turn is None or not turn.held:
-            return {}
-        if self.turn_taking.held:
+            return []
+        if not scored:
             self.turn_taking.withdraw()
         self._drop_turn()
-        return {
-            "release_requests": [JUDGE, LEAD_IN, ANSWER],
-            "cancel_wakes": [JUDGE, LEAD_IN],
-            "rollback_turn": {"item_ids": list(turn.user_item_ids), "pcm": turn.question_pcm},
-        }
+        return [
+            {
+                "group": turn.request_id,
+                "end_group": True,
+                "rollback_turn": {"item_ids": list(turn.user_item_ids), "pcm": turn.question_pcm},
+            }
+        ]
 
-    def _barge_in(self, onset: np.ndarray, *, played_ms: int, response_id: str | None) -> Actions:
+    def _barge_in(self, onset: np.ndarray, *, played_ms: int, response_id: str | None) -> Steps:
         turn = self.turn
         played_ms = max(played_ms, self.turn_taking.aligner.played_ms)
         self._drop_turn()
         self.turn_taking.aligner.clear()
         onset_pcm = onset.astype("<f4", copy=False).tobytes()
-        actions: Actions = {"release_requests": [JUDGE, LEAD_IN, ANSWER], "cancel_wakes": [JUDGE, LEAD_IN]}
-        if turn is None or self.options.keep_interrupted and played_ms >= self.options.false_start_ms:
-            actions["rollback_turn"] = {"pcm": onset_pcm}
-            return actions
+        if turn is None:
+            return [{"rollback_turn": {"pcm": onset_pcm}}]
+        step: Actions = {"group": turn.request_id, "end_group": True}
+        if self.options.keep_interrupted and played_ms >= self.options.false_start_ms:
+            step["rollback_turn"] = {"pcm": onset_pcm}
+            return [step]
         items = list(turn.user_item_ids)
         if response_id is not None:
             items.append(f"item_{response_id}")
         false_start = self.options.false_start_ms > 0 and played_ms < self.options.false_start_ms
-        actions["rollback_turn"] = {
-            "item_ids": items,
-            "pcm": turn.question_pcm + onset_pcm if false_start else onset_pcm,
-        }
-        return actions
+        step["rollback_turn"] = {"item_ids": items, "pcm": turn.question_pcm + onset_pcm if false_start else onset_pcm}
+        return [step]
 
-    def _advance(self, turn: Turn) -> Actions:
+    def _advance(self, turn: Turn) -> Steps:
         """Move a released Think-First turn on: lead-in while reasoning, then Phase 2 after the lead-in."""
         if turn is not self.turn or turn.held or turn.answering:
-            return {}
+            return []
+        group = turn.request_id
+        ctx = turn.context
         if not turn.phase1_done:
             if self.options.lead_in and turn.lead_in == "none":
                 turn.lead_in = "pending"
-                ctx = turn.context
                 prompt = build_lead_in_prompt(ctx.messages, audios=ctx.audios, reply_prefix=self.options.reply_prefix)
                 sampling = _stage0_sampling(
                     ctx.sampling,
@@ -383,17 +477,17 @@ class DuplexV0Turns:
                     stop_token_ids=list(STEP_AUDIO_SPEECH_STOP_TOKEN_IDS),
                     output_kind=RequestOutputKind.DELTA,
                 )
-                return {"submit_requests": [DuplexPluginRequest(LEAD_IN, 0, prompt, sampling, final_stage_id=1)]}
-            return {}
-        actions: Actions = {}
+                request = DuplexPluginRequest(LEAD_IN, 0, prompt, sampling, final_stage_id=1)
+                return [{"group": group, "submit_requests": [request]}]
+            return []
+        if turn.lead_in == "playing":
+            return [{"group": group, "wake_after_s": {LEAD_IN: LEAD_IN_WAIT_S}}]
+        step: Actions = {"group": group, "cancel_wakes": [LEAD_IN]}
         if turn.lead_in == "pending":
             # Phase 1 ended before the lead-in played: drop it and answer now.
             turn.lead_in, turn.lead_in_events = "done", []
-            actions = {"release_requests": [LEAD_IN]}
-        elif turn.lead_in == "playing":
-            return {"wake_after_s": {LEAD_IN: LEAD_IN_WAIT_S}}
+            step["release_requests"] = [LEAD_IN]
         turn.answering = True
-        ctx = turn.context
         prompt = build_spoken_prompt(
             ctx.messages,
             audios=ctx.audios,
@@ -402,24 +496,18 @@ class DuplexV0Turns:
             reply_prefix=self.options.reply_prefix,
         )
         sampling = _stage0_sampling(ctx.sampling, output_kind=RequestOutputKind.DELTA)
-        return merge_actions(
-            actions,
-            {
-                "cancel_wakes": [LEAD_IN],
-                "submit_requests": [DuplexPluginRequest(ANSWER, 0, prompt, sampling, final_stage_id=1)],
-            },
-        )
+        step["submit_requests"] = [DuplexPluginRequest(ANSWER, 0, prompt, sampling, final_stage_id=1)]
+        return [step]
 
-    def _play_lead_in(self, turn: Turn) -> Actions:
+    def _play_lead_in(self, turn: Turn) -> Steps:
         turn.lead_in = "playing"
-        buffered, turn.lead_in_events = turn.lead_in_events, []
-        finished = any(e.get("_lead_in_finished") for e in buffered)
-        events = [e for e in buffered if not e.get("_lead_in_finished")]
-        actions: Actions = {"promoted_model_events": self._as_response(turn, events, final=False)}
-        if finished:
+        events, turn.lead_in_events = turn.lead_in_events, []
+        promoted = self._as_response(turn, events, final=False)
+        steps: Steps = [{"group": turn.request_id, "promoted_model_events": promoted}]
+        if turn.lead_in_generated:
             turn.lead_in = "done"
-            merge_actions(actions, self._advance(turn))
-        return actions
+            steps += self._advance(turn)
+        return steps
 
     def _drop_turn(self) -> None:
         turn, self.turn = self.turn, None
@@ -428,6 +516,7 @@ class DuplexV0Turns:
 
     def on_session_closed(self) -> None:
         self._drop_turn()
+        self.speculation = None
 
 
 def question_pcm(payload: Mapping[str, object]) -> bytes:
@@ -446,4 +535,4 @@ def unanswered_user_item_ids(conversation: Sequence[object], item_ids: Sequence[
     )
 
 
-__all__ = ["DuplexV0Turns", "Turn", "TurnContext", "merge_actions", "question_pcm", "unanswered_user_item_ids"]
+__all__ = ["DuplexV0Turns", "Speculation", "Turn", "TurnContext", "question_pcm", "unanswered_user_item_ids"]

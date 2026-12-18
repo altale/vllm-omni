@@ -93,6 +93,7 @@ from vllm_omni.engine.duplex.events import (
 from vllm_omni.engine.duplex.plugin import (
     DuplexModelPlugin,
     DuplexModelSessionState,
+    DuplexPluginRequest,
     DuplexUnitDecision,
     PcmAppendReservation,
     settle_response_runtime,
@@ -1262,19 +1263,20 @@ class DuplexSessionRunner:
         if self.memory.handle_event(item.kind, item.payload):
             return
         if item.kind == "plugin_request_output":
-            request_id = str(item.payload["request_id"])
-            error = item.payload.get("error")
-            # A failed request may already be cleaned up by the orchestrator; its tag travels along.
-            tag = item.payload.get("tag") if error is not None else self.plugin_requests.tag_of(request_id)
-            if not isinstance(tag, str) or self.run.closing or self.session.state != DuplexSessionState.OPEN:
+            if self.run.closing or self.session.state != DuplexSessionState.OPEN:
                 return
-            finished = item.payload["finished"] is True
-            if finished:
-                await self.plugin_requests.release(request_id, abort=error is not None)
+            owner = self.plugin_requests.take_output(item.payload)
+            if owner is None:
+                return
+            error = item.payload.get("error")
+            finished = item.payload.get("finished") is True or error is not None
+            if finished and item.payload.get("submit_failed") is not True:
+                await self.plugin_requests.release(str(item.payload["request_id"]), abort=error is not None)
             await self._apply_plugin_actions(
                 self.plugin.on_plugin_request_output(
                     self.model_state,
-                    tag=tag,
+                    group=owner[0],
+                    tag=owner[1],
                     output=item.payload.get("output"),
                     finished=finished,
                     error=error if isinstance(error, BaseException) else None,
@@ -1282,13 +1284,13 @@ class DuplexSessionRunner:
             )
             return
         if item.kind == "plugin_wake":
-            tag = str(item.payload["tag"])
-            if (
-                self.plugin_requests.take_wake(tag, item.payload["seq"])
-                and not self.run.closing
-                and self.session.state == DuplexSessionState.OPEN
-            ):
-                await self._apply_plugin_actions(self.plugin.on_plugin_wake(self.model_state, tag=tag))
+            if self.run.closing or self.session.state != DuplexSessionState.OPEN:
+                return
+            owner = self.plugin_requests.take_wake(item.payload)
+            if owner is not None:
+                await self._apply_plugin_actions(
+                    self.plugin.on_plugin_wake(self.model_state, group=owner[0], tag=owner[1])
+                )
             return
         if item.kind == "input_processed":
             if (
@@ -1959,46 +1961,68 @@ class DuplexSessionRunner:
         self._finalized_tool_calls.clear()
         self._applied_tool_call_settlements.clear()
 
+    def _plugin_actions_apply(self) -> bool:
+        return not self.run.closing and self.session.state == DuplexSessionState.OPEN
+
     async def _apply_plugin_actions(self, actions: object) -> None:
-        """Run the plugin actions a model's turn policy returned (see ``on_plugin_request_output``)."""
-        if not isinstance(actions, Mapping) or self.run.closing or self.session.state != DuplexSessionState.OPEN:
+        """Run plugin actions (see ``DuplexModelPlugin.on_plugin_request_output``).
+
+        ``actions`` is one mapping or a sequence of them, applied in order. The
+        keys of one mapping run in a fixed order. A submit failure is released
+        by the request runtime and reaches the plugin later on the mailbox, so
+        nothing here re-enters the plugin.
+        """
+        batch = [actions] if isinstance(actions, Mapping) else actions
+        if not isinstance(batch, list | tuple):
             return
-        for tag in actions.get("cancel_wakes") or ():
-            self.plugin_requests.cancel_wake(str(tag))
-        for tag in actions.get("release_requests") or ():
-            await self.plugin_requests.release_tag(str(tag))
-        rollback = actions.get("rollback_turn")
-        if isinstance(rollback, Mapping):
-            await self._rollback_turn(rollback)
-        for promoted in actions.get("promoted_model_events") or ():
+        for step in batch:
+            if not isinstance(step, Mapping) or not self._plugin_actions_apply():
+                return
+            if not await self._apply_plugin_step(step):
+                return
+
+    async def _apply_plugin_step(self, step: Mapping[str, object]) -> bool:
+        requests = self.plugin_requests
+        group = str(step.get("group", ""))
+        if step.get("end_group") is True:
+            await requests.end_group(group)
+        for tag in _str_list(step.get("cancel_wakes")):
+            requests.cancel_wake(group, tag)
+        for tag in _str_list(step.get("release_requests")):
+            await requests.release_tag(group, tag)
+        rollback = step.get("rollback_turn")
+        if isinstance(rollback, Mapping) and self._plugin_actions_apply():
+            await self._rollback_turn(rollback, group=group)
+        for promoted in _list(step.get("promoted_model_events")):
+            if not self._plugin_actions_apply():
+                return False
             if isinstance(promoted, dict):
                 close_reason, _ = await self.model._send_one_model_output_event(
                     promoted, expected_epoch=self.session.epoch
                 )
                 if close_reason is not None:
                     await self._close_from_runtime(close_reason)
-                    return
-        for request in actions.get("submit_requests") or ():
-            try:
-                await self.plugin_requests.submit(request)
-            except Exception as exc:
-                logger.warning("Duplex plugin request submission failed: %s", type(exc).__name__)
-                await self._apply_plugin_actions(
-                    self.plugin.on_plugin_request_output(
-                        self.model_state, tag=request.tag, output=None, finished=True, error=exc
-                    )
-                )
-        fail = actions.get("fail_response")
-        if isinstance(fail, str) and self.session.active_request_id is not None:
-            self.on_stage_failure(0, RuntimeError(fail), request_id=self.session.active_request_id)
-        wakes = actions.get("wake_after_s")
-        if isinstance(wakes, Mapping):
+                    return False
+        for request in _list(step.get("submit_requests")):
+            if not self._plugin_actions_apply():
+                return False
+            if isinstance(request, DuplexPluginRequest):
+                await requests.submit(group, request)
+        fail = step.get("fail_response")
+        if isinstance(fail, str) and group and self.session.active_request_id == group:
+            self.on_stage_failure(0, RuntimeError(fail), request_id=group)
+        wakes = step.get("wake_after_s")
+        if isinstance(wakes, Mapping) and self._plugin_actions_apply():
             for tag, delay_s in wakes.items():
-                self.plugin_requests.wake_after(str(tag), float(delay_s))
+                requests.wake_after(group, str(tag), float(delay_s))
+        return self._plugin_actions_apply()
 
-    async def _rollback_turn(self, rollback: Mapping[str, object]) -> None:
-        """Take a turn back as the client could: cancel its response, delete its items, keep its audio."""
-        if self.session.active_response_id is not None:
+    async def _rollback_turn(self, rollback: Mapping[str, object], *, group: str) -> None:
+        """Take a turn back as the client could: cancel its response, delete its items, keep its audio.
+
+        Only the group's own response is cancelled: ``group`` names its request.
+        """
+        if group and self.session.active_request_id == group and self.session.active_response_id is not None:
             await self._on_command(CancelResponse())
         item_ids = rollback.get("item_ids")
         for item_id in item_ids if isinstance(item_ids, list | tuple) else ():
@@ -2381,7 +2405,7 @@ class DuplexSessionRunner:
                 if isinstance(decision_override, Mapping):
                     plugin_overlap = decision_override
                 after_barge_in = cp_event.get("after_barge_in")
-                await self._apply_plugin_actions(cp_event)
+                await self._apply_plugin_actions(cp_event.get("plugin_actions"))
                 if self.run.closing or session.state != DuplexSessionState.OPEN:
                     return
         auto_responds = self._session_auto_responds()
@@ -4418,6 +4442,14 @@ class DuplexSessionRunner:
     # ------------------------------------------------------------------ #
     # playback.ack (moved from OmniDuplexSessionHandler)                 #
     # ------------------------------------------------------------------ #
+
+
+def _list(value: object) -> list[object]:
+    return list(value) if isinstance(value, list | tuple) else []
+
+
+def _str_list(value: object) -> list[str]:
+    return [str(v) for v in _list(value)]
 
 
 __all__ = ["DuplexSessionRunner"]

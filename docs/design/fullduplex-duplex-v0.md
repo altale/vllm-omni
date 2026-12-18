@@ -63,6 +63,22 @@ While a reply plays, the controller decides STOP versus BACKCHANNEL in
 stream. In `judge` mode without controller weights, 240 ms of speech during
 playback is a STOP.
 
+## Turn state
+
+`DuplexV0Turns` alone knows whether a reply is held. The frame scorer gets
+that as an input, so the two cannot disagree. A speculative start first
+exists as a speculation: the commit it asked for, identified by the user
+items that commit adds. It becomes the held turn only when a planned turn
+answers those items. A commit that adds no item discards it at the next
+append, so it never holds a later turn. If the caller speaks again, or the
+quiet runs out, before the turn is planned, the planned turn is taken back or
+starts unheld.
+
+Every request and timer of a turn is in the turn's group, the id of its first
+request. Starting a new turn, a withdrawal and a barge-in end the old group.
+A planned turn belongs to its epoch: once a cancellation moves the epoch on,
+the next append drops the turn, and results of its requests never arrive.
+
 ## Turn lifecycle
 
 A turn starts as an ordinary committed user turn with one response. Its
@@ -119,6 +135,8 @@ it cannot be split back into its parts.
 CPU tests under `tests/model_executor/models/duplex_v0/` drive a real runner
 against a recording stage port and a scripted controller:
 
+- `test_turn_states.py`: speculation ownership, request identity and the order
+  and failure handling of plugin actions
 - `test_turns.py`: controller commits, backchannels, the three barge-in
   outcomes, judge release and withdrawal, judge timeouts and failures,
   Think-First with the lead-in, and session close

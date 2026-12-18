@@ -680,26 +680,30 @@ class DuplexV0Plugin(DuplexModelPlugin):
         )
         playback = getattr(session, "playback", None)
         committed_ms = getattr(playback, "committed_ms", 0)
+        epoch = getattr(session, "epoch", 0)
         return await self._turns(state).on_audio(
             pcm,
             assistant_playing=assistant_playing,
             played_ms=committed_ms if isinstance(committed_ms, int) else 0,
             response_id=getattr(session, "active_response_id", None) or getattr(session, "last_response_id", None),
+            epoch=epoch if isinstance(epoch, int) else 0,
+            item_ids=frozenset(str(i) for i in getattr(session, "history_item_ids", ())),
         )
 
     def on_plugin_request_output(
         self,
         state: DuplexModelSessionState,
         *,
+        group: str,
         tag: str,
         output: object | None,
         finished: bool,
         error: BaseException | None = None,
-    ) -> Mapping[str, object] | None:
-        return self._turns(state).on_request_output(tag, output, finished=finished, error=error)
+    ) -> object:
+        return self._turns(state).on_request_output(group, tag, output, finished=finished, error=error)
 
-    def on_plugin_wake(self, state: DuplexModelSessionState, *, tag: str) -> Mapping[str, object] | None:
-        return self._turns(state).on_wake(tag)
+    def on_plugin_wake(self, state: DuplexModelSessionState, *, group: str, tag: str) -> object:
+        return self._turns(state).on_wake(group, tag)
 
     def plan_append(
         self,
@@ -714,7 +718,7 @@ class DuplexV0Plugin(DuplexModelPlugin):
         final: bool,
         sampling_params: object | None = None,
     ) -> DuplexAppendPlan:
-        del fence, seq, turn_seq, final
+        del seq, turn_seq, final
         system_prompt, messages, audios = self.resolve_turn(
             session_config, runtime_config=runtime_config, payload=payload
         )
@@ -751,6 +755,7 @@ class DuplexV0Plugin(DuplexModelPlugin):
             plan_sampling = None
         actions = turns.start_turn(
             request_id,
+            epoch=int(getattr(fence, "epoch", 0)),
             user_item_ids=cast("tuple[str, ...]", session_config.get("_duplex_v0_turn_items", ())),
             question_pcm=question_pcm(payload),
             context=context,

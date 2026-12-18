@@ -41,58 +41,68 @@ def is_plugin_request(request_id: str | None) -> bool:
 
 @dataclass(slots=True)
 class _LiveRequest:
+    group: str
     tag: str
     stage_id: int
     final_stage_id: int
+    epoch: int
 
 
 class PluginRequestRuntime:
+    """Plugin requests and timers of one session, each owned by a plugin-chosen group.
+
+    A group is the unit the plugin ends at once (for duplex-v0, one turn).
+    Every result reaches the plugin on the runner mailbox with its group and
+    tag, and only while its request is still live in the epoch it was
+    submitted in: a released or retired request never reaches the plugin.
+    """
+
     def __init__(self, ctx: DuplexSessionContext, *, post: Callable[[str, dict[str, object]], None]) -> None:
         self._ctx = ctx
         self._post = post
         self._live: dict[str, _LiveRequest] = {}
-        self._wakes: dict[str, tuple[int, asyncio.TimerHandle]] = {}
+        self._wakes: dict[tuple[str, str], tuple[int, asyncio.TimerHandle]] = {}
         self._wake_seq = 0
 
-    def _owned(self, request_id: str) -> _LiveRequest | None:
-        """The live request, forgetting one whose reservation the session already released."""
-        entry = self._live.get(request_id)
-        if entry is not None and (entry.stage_id, request_id) not in self._ctx.session.request_resources:
-            del self._live[request_id]
-            return None
-        return entry
-
-    def request_ids(self, tag: str) -> list[str]:
-        return [request_id for request_id, entry in list(self._live.items()) if entry.tag == tag]
-
-    async def submit(self, request: DuplexPluginRequest) -> str:
+    async def submit(self, group: str, request: DuplexPluginRequest) -> None:
+        """Reserve and submit ``request``. A failure is released here and posted as the request's error."""
         session = self._ctx.session
         final_stage_id = request.stage_id if request.final_stage_id is None else request.final_stage_id
-        if not 0 <= request.stage_id <= final_stage_id < self._ctx.stage_port.stage_count:
-            raise ValueError(f"Invalid plugin request stages: {request.stage_id}..{final_stage_id}")
         request_id = duplex_resource_request_id(session.fence, f"{_ROLE_PREFIX}{request.tag}-{uuid.uuid4().hex[:8]}")
-        sampling = list(self._ctx.manager.sampling_params_for(session))
-        if request.sampling_params is not None:
-            sampling[request.stage_id] = request.sampling_params
-        context = DuplexStageRequestContext(
-            request_id=request_id,
-            session_id=session.session_id,
-            fence=session.fence,
-            stage_id=request.stage_id,
-            final_stage_id=final_stage_id,
-            config_generation=session.config_generation,
-            sampling_params=tuple(sampling),
-        )
-        session.reserve_stage_request(request.stage_id, request_id, fence=context.fence)
-        # Marked submitted before yielding, so a concurrent close aborts the request.
-        session.request_resources[(request.stage_id, request_id)].submitted = True
-        self._ctx.stage_port.ensure_request(context)
-        self._ctx.manager.register_request(request_id, session.session_id)
-        self._live[request_id] = _LiveRequest(request.tag, request.stage_id, final_stage_id)
-        await self._ctx.stage_port.submit(
-            DuplexStageSubmission(context, request.prompt, already_submitted=False, resumable=False)
-        )
-        return request_id
+        try:
+            if not 0 <= request.stage_id <= final_stage_id < self._ctx.stage_port.stage_count:
+                raise ValueError(f"Invalid plugin request stages: {request.stage_id}..{final_stage_id}")
+            sampling = list(self._ctx.manager.sampling_params_for(session))
+            if request.sampling_params is not None:
+                sampling[request.stage_id] = request.sampling_params
+            context = DuplexStageRequestContext(
+                request_id=request_id,
+                session_id=session.session_id,
+                fence=session.fence,
+                stage_id=request.stage_id,
+                final_stage_id=final_stage_id,
+                config_generation=session.config_generation,
+                sampling_params=tuple(sampling),
+            )
+            session.reserve_stage_request(request.stage_id, request_id, fence=context.fence)
+            # Marked submitted before yielding, so a concurrent close aborts the request.
+            session.request_resources[(request.stage_id, request_id)].submitted = True
+            self._live[request_id] = _LiveRequest(group, request.tag, request.stage_id, final_stage_id, session.epoch)
+            self._ctx.stage_port.ensure_request(context)
+            self._ctx.manager.register_request(request_id, session.session_id)
+            await self._ctx.stage_port.submit(
+                DuplexStageSubmission(context, request.prompt, already_submitted=False, resumable=False)
+            )
+        except asyncio.CancelledError:
+            await asyncio.shield(self.release(request_id))
+            raise
+        except Exception as exc:
+            logger.warning("Duplex plugin request submission failed: %s", type(exc).__name__)
+            await self.release(request_id)
+            self._post(
+                "plugin_request_output",
+                {"group": group, "tag": request.tag, "request_id": request_id, "error": exc, "submit_failed": True},
+            )
 
     def on_output(self, request_id: str, stage_id: int, output: object, *, finished: bool) -> bool:
         """Route a plugin request's output to the mailbox; True when ``request_id`` is one."""
@@ -108,25 +118,31 @@ class PluginRequestRuntime:
         if not is_plugin_request(request_id):
             return False
         assert request_id is not None
-        entry = self._live.get(request_id)
-        if entry is not None:
-            self._post(
-                "plugin_request_output",
-                {"request_id": request_id, "tag": entry.tag, "error": error, "finished": True},
-            )
+        if request_id in self._live:
+            self._post("plugin_request_output", {"request_id": request_id, "error": error, "finished": True})
         return True
 
-    def tag_of(self, request_id: str) -> str | None:
-        """The tag of a live request whose output arrived on the mailbox."""
-        entry = self._owned(request_id)
-        return entry.tag if entry is not None else None
+    def take_output(self, payload: dict[str, object]) -> tuple[str, str] | None:
+        """On the mailbox: the (group, tag) a posted result belongs to, or None when it is stale.
+
+        A result is stale once its request was released (its group ended, it
+        finished, or it was replaced) or its epoch retired. A submit failure was
+        released when it was posted and is delivered once.
+        """
+        if payload.get("submit_failed") is True:
+            return str(payload["group"]), str(payload["tag"])
+        request_id = payload.get("request_id")
+        entry = self._live.get(request_id) if isinstance(request_id, str) else None
+        if entry is None or entry.epoch != self._ctx.session.epoch:
+            return None
+        return entry.group, entry.tag
 
     async def release(self, request_id: str, *, abort: bool = True) -> None:
         entry = self._live.pop(request_id, None)
-        if entry is None:
-            return
         session = self._ctx.session
-        if (entry.stage_id, request_id) not in session.request_resources:
+        stage_id = entry.stage_id if entry is not None else None
+        keys = [k for k in session.request_resources if k[1] == request_id and (stage_id is None or k[0] == stage_id)]
+        if not keys:
             return
         try:
             await self._ctx.stage_port.cleanup([request_id], abort=abort)
@@ -134,33 +150,47 @@ class PluginRequestRuntime:
             # Keep the reservation for the manager's teardown retry.
             logger.warning("Duplex plugin request cleanup failed: %s", type(exc).__name__)
             return
-        session.request_resources.pop((entry.stage_id, request_id), None)
+        for key in keys:
+            session.request_resources.pop(key, None)
         self._ctx.manager.unregister_request(request_id)
 
-    async def release_tag(self, tag: str) -> None:
-        for request_id in self.request_ids(tag):
-            await self.release(request_id)
+    async def release_tag(self, group: str, tag: str) -> None:
+        for request_id, entry in list(self._live.items()):
+            if entry.group == group and entry.tag == tag:
+                await self.release(request_id)
 
-    def wake_after(self, tag: str, delay_s: float) -> None:
-        """Post ``plugin_wake`` for ``tag`` after ``delay_s``, replacing an earlier timer of that tag."""
-        self.cancel_wake(tag)
+    async def end_group(self, group: str) -> None:
+        """Stop every timer and request of ``group``."""
+        for key in [k for k in self._wakes if k[0] == group]:
+            self.cancel_wake(*key)
+        for request_id, entry in list(self._live.items()):
+            if entry.group == group:
+                await self.release(request_id)
+
+    def wake_after(self, group: str, tag: str, delay_s: float) -> None:
+        """Post ``plugin_wake`` after ``delay_s``, replacing an earlier timer of the same group and tag."""
+        self.cancel_wake(group, tag)
         self._wake_seq += 1
-        payload = {"tag": tag, "seq": self._wake_seq}
+        payload = {"group": group, "tag": tag, "seq": self._wake_seq, "epoch": self._ctx.session.epoch}
         handle = asyncio.get_running_loop().call_later(max(0.0, float(delay_s)), self._post, "plugin_wake", payload)
-        self._wakes[tag] = (self._wake_seq, handle)
+        self._wakes[(group, tag)] = (self._wake_seq, handle)
 
-    def cancel_wake(self, tag: str) -> None:
-        entry = self._wakes.pop(tag, None)
+    def cancel_wake(self, group: str, tag: str) -> None:
+        entry = self._wakes.pop((group, tag), None)
         if entry is not None:
             entry[1].cancel()
 
-    def take_wake(self, tag: str, seq: object) -> bool:
-        """Whether a fired wake is still the current timer of its tag (not cancelled or replaced since)."""
-        entry = self._wakes.get(tag)
-        if entry is None or entry[0] != seq:
-            return False
-        del self._wakes[tag]
-        return True
+    def take_wake(self, payload: dict[str, object]) -> tuple[str, str] | None:
+        """On the mailbox: the (group, tag) of a fired timer still current.
+
+        None once the timer was cancelled or replaced, or its epoch retired.
+        """
+        key = (str(payload.get("group")), str(payload.get("tag")))
+        entry = self._wakes.get(key)
+        if entry is None or entry[0] != payload.get("seq"):
+            return None
+        del self._wakes[key]
+        return key if payload.get("epoch") == self._ctx.session.epoch else None
 
     def close(self) -> None:
         """Stop timers; the session's teardown cleans up the reserved requests."""

@@ -523,12 +523,12 @@ class DuplexAuxiliaryPolicy:
 
 @dataclass(frozen=True, slots=True)
 class DuplexPluginRequest:
-    """A private request a plugin's turn policy submits (``DuplexModelPlugin.step_control_plane_audio``).
+    """A private request of a plugin's turn policy, submitted by a ``submit_requests`` action.
 
     It enters at ``stage_id`` and ends at ``final_stage_id`` (default: the same
     stage). ``sampling_params`` replaces the session's parameters for the entry
     stage; ``None`` keeps them. Outputs never reach the data plane: they return
-    to ``on_plugin_request_output`` under ``tag``.
+    to ``on_plugin_request_output`` under the action's group and ``tag``.
     """
 
     tag: str
@@ -790,7 +790,7 @@ class DuplexModelPlugin(ABC):
         - ``commit_turn``: commit the input buffer after this append and
           request a response, as a server-VAD turn end does.
         - ``control_plane_payload``: keys merged into the append payload.
-        - Plugin actions (see ``on_plugin_request_output``).
+        - ``plugin_actions``: plugin actions run at once (see ``on_plugin_request_output``).
         """
         return None
 
@@ -798,26 +798,41 @@ class DuplexModelPlugin(ABC):
         self,
         state: DuplexModelSessionState,
         *,
+        group: str,
         tag: str,
         output: object | None,
         finished: bool,
         error: BaseException | None = None,
-    ) -> Mapping[str, object] | None:
+    ) -> object:
         """React to an output (or the failure) of a ``DuplexPluginRequest``, on the session loop.
 
-        Plugin actions, all optional: ``submit_requests`` (``DuplexPluginRequest``
-        list), ``release_requests`` (tags to abort), ``promoted_model_events``
-        (model output events emitted under the active response),
-        ``rollback_turn`` (``item_ids`` to delete after cancelling the active
-        response, and raw ``pcm`` to restore at the front of the input buffer),
-        ``wake_after_s`` (tag to delay, for ``on_plugin_wake``) and
-        ``cancel_wakes`` (tags). The data plane can return the same actions as
-        a projected event's ``plugin_actions``.
+        Called only while the request is live: once its group ended, its tag was
+        released or its epoch retired, its results are dropped. A failed submit
+        arrives here as ``error`` after the actions that submitted it.
+
+        Returns plugin actions: one mapping or a list of them, applied in order.
+        Each mapping is scoped to its ``group`` (a plugin-chosen owner, such as
+        a turn) and runs its keys in this order, all optional:
+
+        1. ``end_group``: abort the group's requests and cancel its timers.
+        2. ``cancel_wakes``: timer tags to cancel.
+        3. ``release_requests``: request tags to abort.
+        4. ``rollback_turn``: cancel the group's response if it is the active
+           one (the group names its request), delete ``item_ids``, and restore
+           raw ``pcm`` at the front of the input buffer.
+        5. ``promoted_model_events``: model output events emitted under the
+           active response.
+        6. ``submit_requests``: ``DuplexPluginRequest``s.
+        7. ``fail_response``: fail the group's response with this message.
+        8. ``wake_after_s``: timer tag to delay, for ``on_plugin_wake``.
+
+        The append plan and a projected data-plane event can carry the same
+        actions as ``plugin_actions``.
         """
         return None
 
-    def on_plugin_wake(self, state: DuplexModelSessionState, *, tag: str) -> Mapping[str, object] | None:
-        """A ``wake_after_s`` timer fired; return plugin actions."""
+    def on_plugin_wake(self, state: DuplexModelSessionState, *, group: str, tag: str) -> object:
+        """A ``wake_after_s`` timer that was neither cancelled nor replaced fired; return plugin actions."""
         return None
 
     def on_history_item_deleted(self, *, state: DuplexModelSessionState, item_id: str) -> int:

@@ -153,7 +153,6 @@ class DuplexV0TurnTaking(TurnController):
         self._silence_frames = 0
         self._voiced_run = 0
         self._onset: deque[np.ndarray] = deque(maxlen=max(1, config.onset_frames))
-        self.held = False
 
     @property
     def silence_ms(self) -> int:
@@ -165,7 +164,6 @@ class DuplexV0TurnTaking(TurnController):
 
     def release(self) -> None:
         """A held reply starts playing. Speech the caller began meanwhile stays as barge-in onset."""
-        self.held = False
         self._turn_voiced = 0
         keep = min(self._voiced_run, len(self._onset))
         onset = list(self._onset)[len(self._onset) - keep :]
@@ -175,7 +173,6 @@ class DuplexV0TurnTaking(TurnController):
 
     def withdraw(self) -> None:
         """A held reply is withdrawn; the caller's turn goes on with the speech heard since."""
-        self.held = False
         self._turn_voiced += sum(1 for f in self._onset if frame_is_voiced(f, self.config.vad_db))
         self._onset.clear()
 
@@ -185,11 +182,16 @@ class DuplexV0TurnTaking(TurnController):
         self._silence_frames = 0
         self._voiced_run = 0
         self._onset.clear()
-        self.held = False
         if self._backend is not None:
             self._ctl_state = self._backend.new_session()
 
-    async def step(self, pcm: np.ndarray, *, assistant_playing: bool) -> list[TurnControllerOutput]:
+    async def step(self, pcm: np.ndarray, *, assistant_playing: bool, held: bool = False) -> list[TurnControllerOutput]:
+        """Score whole 80 ms frames; keep the rest for the next call.
+
+        ``held`` says whether a speculative reply is held, as the turn policy
+        knows it. Within one call the held state follows the frames' own
+        events: EAGER_END holds, RESUMED and a timeout TURN_END let go.
+        """
         samples = np.asarray(pcm, dtype=np.float32).reshape(-1)
         combined = np.concatenate([self._pending, samples]) if self._pending.size else samples
         frames = combined.size // FRAME_SAMPLES
@@ -198,17 +200,23 @@ class DuplexV0TurnTaking(TurnController):
         for index in range(frames):
             frame = combined[index * FRAME_SAMPLES : (index + 1) * FRAME_SAMPLES]
             # A decision ends the reply for the frames after it in the same step.
-            playing = assistant_playing and not any(o.event in (E.TAKEN, E.RESUMED) for o in outputs)
-            outputs.append(await self._step_frame(frame, playing=playing))
+            out = await self._step_frame(frame, playing=assistant_playing and not held, held=held)
+            if out.event is E.EAGER_END:
+                held = True
+            elif out.event is E.RESUMED or (out.event is E.TURN_END and out.metadata.get("release")):
+                held = False
+            if out.event in (E.TAKEN, E.RESUMED):
+                assistant_playing = False  # the decision ends the reply for the frames after it
+            outputs.append(out)
         return outputs
 
-    async def _step_frame(self, frame: np.ndarray, *, playing: bool) -> TurnControllerOutput:
+    async def _step_frame(self, frame: np.ndarray, *, playing: bool, held: bool) -> TurnControllerOutput:
         cfg = self.config
         voiced = frame_is_voiced(frame, cfg.vad_db)
         new_onset = voiced and self._silence_frames >= cfg.onset_gap_frames
         self._silence_frames = 0 if voiced else self._silence_frames + 1
         self._voiced_run = self._voiced_run + 1 if voiced else 0
-        active = playing or self.held
+        active = playing or held
         if not active:
             self._turn_voiced += int(voiced)
         else:
@@ -216,7 +224,7 @@ class DuplexV0TurnTaking(TurnController):
                 self._onset.clear()
             self._onset.append(frame.copy())
 
-        own = self.aligner.pop_frame() if playing and not self.held else np.zeros(FRAME_SAMPLES, np.float32)
+        own = self.aligner.pop_frame() if playing else np.zeros(FRAME_SAMPLES, np.float32)
         action = TurnAction.WAIT
         if self._backend is not None and self._ctl_state is not None:
             prediction = await asyncio.to_thread(self._backend.step, self._ctl_state, frame, own)
@@ -226,7 +234,7 @@ class DuplexV0TurnTaking(TurnController):
         if not self.detects_turns:
             return TurnControllerOutput(E.SPEAK if voiced else E.SILENT)
 
-        if self.held:
+        if held:
             if self._voiced_run >= cfg.withdraw_voiced_frames or action == TurnAction.STOP:
                 self.withdraw()
                 return TurnControllerOutput(E.RESUMED)
@@ -250,7 +258,6 @@ class DuplexV0TurnTaking(TurnController):
         enough = self._turn_voiced >= cfg.min_voiced_frames
         if cfg.mode == "judge" and enough and self._silence_frames == cfg.judge_at_frames:
             # The turn's speech still counts: after a withdrawal the next pause asks the judge again.
-            self.held = True
             self._onset.clear()
             return TurnControllerOutput(E.EAGER_END)
         if (cfg.mode == "judge" and enough and self.silence_ms >= cfg.judge_timeout_ms) or (

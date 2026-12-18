@@ -2120,35 +2120,48 @@ The same mapping may carry plugin actions, which run at once.
 A plugin request is a stage request the runner reserves, submits and releases
 for the plugin, outside the session's active request. `DuplexPluginRequest`
 names a tag, the entry stage, the prompt, optional sampling parameters and
-the final stage. `engine/duplex/session/plugin_requests.py` reserves the
-request in `request_resources` before the submit yields and releases it when
-it finishes, when the plugin releases its tag, or when its epoch is retired.
-A barge-in or cancellation therefore aborts plugin requests with the turn.
-The request id carries the `plugin-` role, so other session paths never treat
-it as the active request.
+the final stage. Each request and timer belongs to a group the plugin chooses,
+such as a turn, so the plugin can end everything a turn started at once.
+`engine/duplex/session/plugin_requests.py` reserves the request in
+`request_resources` before the submit yields and releases it when it
+finishes, when the plugin releases its tag or ends its group, or when its
+epoch is retired. A barge-in or cancellation therefore aborts plugin requests
+with the turn. The request id carries the `plugin-` role, so other session
+paths never treat it as the active request.
 
-Outputs and failures reach `on_plugin_request_output` on the runner mailbox,
-in order with the session's other work. `on_plugin_wake` delivers a timer the
-plugin set with `wake_after_s`. Both return plugin actions.
+Outputs, failures and timers reach `on_plugin_request_output` and
+`on_plugin_wake` on the runner mailbox, in order with the session's other
+work, with their group and tag. Liveness is checked where the mailbox
+consumes them: a result of a request that was released or whose epoch
+retired, or a timer that was cancelled, replaced or retired, is dropped. A
+submit that fails is released by the request runtime and reported as the
+request's error after the actions that submitted it, so applying actions
+never re-enters the plugin.
 
 ### Plugin actions
 
 `DuplexAppendPlan.plugin_actions` runs once the turn's own request is
-submitted, and a data plane may return `plugin_actions` from a projection.
-The runner applies the keys in this order:
+submitted. A data plane may return `plugin_actions` from a projection, and
+`step_control_plane_audio` may return them under `plugin_actions`. Actions are
+one mapping or a list of mappings, applied in order, so a plugin keeps the
+order of its decisions. Each mapping is scoped to its `group` and runs its
+keys in this order:
 
 | Key | Effect |
 | --- | --- |
-| `cancel_wakes` | Cancel the plugin's timers with these tags |
-| `release_requests` | Abort and release the plugin requests with these tags |
-| `rollback_turn` | Cancel the active response, delete `item_ids` with `DeleteItem`, then put `pcm` back at the front of the input buffer |
+| `end_group` | Abort the group's requests and cancel its timers |
+| `cancel_wakes` | Cancel the group's timers with these tags |
+| `release_requests` | Abort and release the group's requests with these tags |
+| `rollback_turn` | Cancel the group's response if it is the active one, delete `item_ids` with `DeleteItem`, then put `pcm` back at the front of the input buffer |
 | `promoted_model_events` | Emit model events as the active response's own |
-| `submit_requests` | Submit `DuplexPluginRequest`s. A failed submit reaches `on_plugin_request_output` as an error |
-| `fail_response` | Fail the active response with this message |
-| `wake_after_s` | Set timers, by tag |
+| `submit_requests` | Submit `DuplexPluginRequest`s |
+| `fail_response` | Fail the group's response with this message if it is the active one |
+| `wake_after_s` | Set the group's timers, by tag |
 
-A rollback uses the same commands a client could send, so it emits the same
-events and keeps the same history invariants.
+A group names the request of its response, which is how `rollback_turn` and
+`fail_response` find it. A rollback uses the same commands a client could
+send, so it emits the same events and keeps the same history invariants. The
+runner stops applying actions once the session starts closing.
 
 See the [duplex-v0 design](fullduplex-duplex-v0.md) for a plugin that uses
 these hooks.
