@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from importlib import import_module
@@ -46,10 +46,12 @@ if TYPE_CHECKING:
 
     from vllm_omni.config.omni_config import StageConfigType
     from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig, PipelineConfig
+    from vllm_omni.engine.duplex.commands import DuplexCommand
     from vllm_omni.engine.duplex.session.context_ledger import DuplexContextLedger
     from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession
     from vllm_omni.engine.duplex.session.history_calibration import HistoryCalibrationPolicy
     from vllm_omni.engine.duplex.session.history_snapshot import DuplexHistorySnapshot
+    from vllm_omni.engine.duplex.session.runner import DuplexSessionRunner
     from vllm_omni.engine.duplex.session.tool_calls import ToolCallAbandonment, ToolCallOrigin, ToolCallSettlement
 
 
@@ -572,6 +574,34 @@ class DuplexAuxiliaryRequest:
     retry_cooldown_s: float | None = None
 
 
+class DuplexSessionExtension:
+    """Model-owned session logic the runner consults at fixed points; every default does nothing.
+
+    For a model whose turn handling needs more than the plugin hooks, such as
+    extra requests per turn. It works on the runner it was created for, always
+    on the session loop, and owns what it starts there.
+    """
+
+    def on_stage_output(self, request_id: str, stage_id: int, output: object, *, finished: bool) -> bool:
+        """Claim the output of a request this extension submitted: the session then ignores it."""
+        return False
+
+    def on_stage_failure(self, request_id: str | None, error: BaseException) -> bool:
+        """Claim the failure of a request this extension submitted."""
+        return False
+
+    async def handle_event(self, kind: str, payload: dict[str, object]) -> bool:
+        """Handle an event this extension put on the runner's mailbox; False when it is not its own."""
+        return False
+
+    async def on_command(self, command: DuplexCommand, run: Callable[[], Awaitable[None]]) -> None:
+        """Run a client command; ``run`` is the session's own handling."""
+        await run()
+
+    def close(self) -> None:
+        """The session is closing."""
+
+
 class DuplexModelPlugin(ABC):
     """Everything vLLM-Omni needs to know about one full-duplex model.
 
@@ -809,6 +839,10 @@ class DuplexModelPlugin(ABC):
         state: DuplexModelSessionState,
     ) -> DuplexAuxiliaryRequest | None:
         """Plan bounded background work from committed text; default opt-out."""
+        return None
+
+    def create_session_extension(self, runner: DuplexSessionRunner) -> DuplexSessionExtension | None:
+        """Model-owned session logic for ``runner``'s session; ``None`` (default) adds nothing."""
         return None
 
     def on_history_item_deleted(self, *, state: DuplexModelSessionState, item_id: str) -> int:

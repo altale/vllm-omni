@@ -2765,6 +2765,28 @@ newer turn.
 See [supported models and deployments](../serving/full_duplex_api.md#enable-full-duplex)
 for the current plugin integrations and deployment configurations.
 
+## Model-owned session logic
+
+A model whose turn handling needs more than the plugin hooks, such as extra
+requests per turn, can return a `DuplexSessionExtension` from
+`create_session_extension`. The runner then consults it at fixed points: stage
+outputs and failures of requests the extension submitted, its own mailbox
+events, client commands, and session close. Without one, which is the
+default, the runner behaves as before. The extension works on the runner
+directly, so it owns any dependence on runner internals.
+
+Such a model can also decide turns from the caller's audio. Besides the
+turn-controller keys, `step_control_plane_audio` may return:
+
+| Key | Effect |
+| --- | --- |
+| `is_speech` | `True` keeps the append as caller speech regardless of the session's energy gate |
+| `commit_turn` | Commit the buffered input as a turn after this append, as the framework detector would |
+| `overlap_decision` | Replace the overlap policy's decision for this append |
+
+The [duplex-v0 design](fullduplex-duplex-v0.md) describes the one model that
+uses this.
+
 ## Heard-text history calibration
 
 With `ack_only`, the client reports how much output audio it played. Some
@@ -2896,6 +2918,7 @@ cancels its tasks and releases its recordings.
   `tests/entrypoints/duplex/test_startup_warmup.py`,
   `tests/clients/**`, `tests/engine/test_duplex_import_boundary.py`,
   `tests/model_executor/models/minicpmo_4_5/duplex/**`,
+  `tests/model_executor/models/duplex_v0/**` (session extension),
   `tests/worker/test_native_duplex_hooks.py`.
 - Calibration CPU suites: `tests/engine/duplex/test_history_calibration.py`
   covers cache eviction, live-suffix rejection and deferred retirement.

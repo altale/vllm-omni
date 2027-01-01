@@ -434,6 +434,7 @@ class DuplexSessionRunner:
         self._input_clock_expire_queued = False
         self._input_clock_config: tuple[int, Mapping[str, object]] | None = None
         self.tool_input = NativeToolInput(self)
+        self.extension = plugin.create_session_extension(self)
 
     # ------------------------------------------------------------------ #
     # Public interface                                                   #
@@ -541,6 +542,11 @@ class DuplexSessionRunner:
         if perf is not None and context.perf_chunks:
             # Marked here, not on the mailbox: forwarded outputs never reach it.
             perf.mark_handled(context.perf_chunks)
+        extension = self.extension
+        if extension is not None and extension.on_stage_output(
+            request_id, stage_id, output, finished=context.segment_finished
+        ):
+            return True
         if self.memory.on_output(request_id, output, finished=context.segment_finished):
             return True
         self.memory.on_foreground_stage_output(
@@ -924,6 +930,8 @@ class DuplexSessionRunner:
         ``session.expired``. Emitting here keeps the order
         ``error`` -> failed ``response.done`` -> ``session.expired``.
         """
+        if self.extension is not None and self.extension.on_stage_failure(request_id, exc):
+            return
         if self.memory.on_error(request_id, exc):
             return
         session = self.session
@@ -1273,6 +1281,8 @@ class DuplexSessionRunner:
             return
         if self.memory.handle_event(item.kind, item.payload):
             return
+        if self.extension is not None and await self.extension.handle_event(item.kind, item.payload):
+            return
         if item.kind == "input_processed":
             if (
                 item.payload.get("epoch") == self.session.epoch
@@ -1431,6 +1441,14 @@ class DuplexSessionRunner:
         self._mailbox.put_nowait(_Internal("native_tool_input_tick", {"generation": generation, "failed": failed}))
 
     async def _on_command(self, command: DuplexCommand, *, tool_input_replay: bool = False) -> None:
+        if self.extension is None:
+            await self._run_command(command, tool_input_replay=tool_input_replay)
+            return
+        await self.extension.on_command(
+            command, lambda: self._run_command(command, tool_input_replay=tool_input_replay)
+        )
+
+    async def _run_command(self, command: DuplexCommand, *, tool_input_replay: bool = False) -> None:
         if not tool_input_replay:
             if isinstance(command, BufferedAudioItem):
                 resolved_item = self.tool_input.resolve_item(command)
@@ -1984,6 +2002,8 @@ class DuplexSessionRunner:
         self.run.close_reason = self.run.close_reason or reason
         self.session.mark_closing()
         self.memory.close()
+        if self.extension is not None:
+            self.extension.close()
         # Every terminal path funnels through here: the control-RPC close, the
         # lease expiry, a runtime close raised by the model channel, and the
         # output-backpressure close. Releasing the call ledger here (rather than
@@ -2343,6 +2363,7 @@ class DuplexSessionRunner:
         # Decoupled control-plane sidecar (e.g. Fish ATD): feed live reverse
         # assistant_playing feedback and annotate turn_controller_event before
         # overlap_policy.decide() runs.
+        overlap_override: object = None
         step_cp = getattr(self.plugin, "step_control_plane_audio", None)
         if not video_only and callable(step_cp):
             cp_playing = helpers.response_in_progress(self.session, self.tasks)
@@ -2355,6 +2376,14 @@ class DuplexSessionRunner:
             )
             if isinstance(cp_event, Mapping):
                 event = {**event, **cp_event}
+                if cp_event.get("is_speech") is True:
+                    payload["is_speech"] = projector.input_audio_buffer_has_audio = True
+                if cp_event.get("commit_turn") is True and vad_result is None:
+                    # The model's turn policy ended the user turn: commit after
+                    # this audio, through the server-VAD commit path.
+                    vad_result = TurnDetectionResult(
+                        is_speech=True, speech_active=False, should_commit=True, backend="model_turn_policy"
+                    )
                 if "turn_controller_event" in cp_event:
                     payload["turn_controller_event"] = cp_event["turn_controller_event"]
                 cp_payload = cp_event.get("control_plane_payload")
@@ -2368,6 +2397,9 @@ class DuplexSessionRunner:
                                 promoted_ev,
                                 expected_epoch=self.session.epoch,
                             )
+                overlap_override = cp_event.get("overlap_decision")
+                if self.run.closing or session.state != DuplexSessionState.OPEN:
+                    return
         auto_responds = self._session_auto_responds()
         defer_append = False
         buffer_overlap_audio = True
@@ -2388,7 +2420,11 @@ class DuplexSessionRunner:
             )
         )
         if overlap_active:
-            decision = overlap_policy.decide(self.session, event, payload, auto_responds=auto_responds)
+            decision = (
+                dict(overlap_override)
+                if isinstance(overlap_override, Mapping)
+                else overlap_policy.decide(self.session, event, payload, auto_responds=auto_responds)
+            )
             if decision.get("action") == "drop":
                 related = event.get("realtime_event_id")
                 if isinstance(related, str) and related:

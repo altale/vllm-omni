@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from collections import defaultdict
 from types import SimpleNamespace
 
 import pytest
 
+from vllm_omni.engine.serialization import serialize_additional_information
 from vllm_omni.model_executor.models.step_audio2.step_audio2_constants import (
     DEFAULT_STREAM_CONFIG,
     DEFAULT_TOKEN_CONFIG,
@@ -128,3 +129,28 @@ def test_step_audio2_async_chunk_emits_eof_when_finished_with_no_remaining_audio
     assert payload.codes.audio.numel() == 0
     assert payload.meta.left_context_size == 1
     assert payload.meta.finished.item() is True
+
+
+@pytest.mark.parametrize("serialized", [False, True], ids=["dict", "payload"])
+@pytest.mark.parametrize(
+    ("info", "skipped"),
+    [
+        ({"skip_token2wav": [True]}, True),
+        ({"skip_token2wav": [True], "other": ["x"]}, True),
+        ({"skip_token2wav": [False]}, False),
+        ({"other": ["x"]}, False),
+    ],
+)
+def test_step_audio2_async_chunk_sends_nothing_for_a_stage0_only_request(info, skipped, serialized):
+    prompt = [1, 2]
+    audio_start = DEFAULT_TOKEN_CONFIG.audio_start
+    request = _req("rid", prompt_token_ids=prompt, all_token_ids=[*prompt, audio_start + 1], finished=True)
+    request.additional_information = serialize_additional_information(info) if serialized else info
+
+    payload = thinker2token2wav_async_chunk(
+        transfer_manager=SimpleNamespace(code_prompt_token_ids=defaultdict(list)),
+        multimodal_output=None,
+        request=request,
+    )
+
+    assert (payload is None) is skipped
